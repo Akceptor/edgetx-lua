@@ -64,7 +64,16 @@ local wallpaper = {
 local windows = {} -- ordered back-to-front; also taskbar order
 local focusedWin = nil -- Page>/< focus, independent of taskbar order
 local dragState = nil -- { win, offX, offY }
+local kbLayout = 1 -- index into NOTEPAD_LAYOUTS; the taskbar tray mirrors it
 local iconDrag = nil -- { icon, offX, offY } while a desktop icon is being moved
+-- EdgeTX reports EVT_TOUCH_TAP only for a gesture it classifies as a tap; a
+-- press it does not classify arrives as FIRST..BREAK with no TAP, and the whole
+-- desktop keys off that one event, so the input is dropped in silence. Queue the
+-- release instead and cancel the queue if a real TAP shows up, which keeps a
+-- gesture that does produce a TAP from firing twice.
+local press = nil     -- { x, y, moved, tapped } for the gesture in progress
+local pendingTap = nil -- { x, y, due } queued release-as-tap
+local PENDING_TAP_TICKS = 6
 local DESKTOP_ICONS -- desktop icons; positions persisted in config
 
 -- Page>/< focus-switch events; raw codes measured with TOOLS/EventProbe.lua
@@ -75,7 +84,6 @@ local TELEM_MIN_EVT = 524 -- Telem key: minimize focused window
 local activeChild = nil -- { name, mod } when running external tool
 local statusMessage = nil
 local statusUntil = 0
-
 local EVT_NAMES = {
   "EVT_VIRTUAL_NEXT", "EVT_VIRTUAL_PREV", "EVT_VIRTUAL_UP", "EVT_VIRTUAL_DOWN",
   "EVT_VIRTUAL_LEFT", "EVT_VIRTUAL_RIGHT", "EVT_VIRTUAL_INC", "EVT_VIRTUAL_DEC",
@@ -286,15 +294,14 @@ local BUILTIN_THEMES = {
   "Matrix",
 }
 
--- io.read/io.write take a *format*, not a file handle: io.write(f, s) errors with
--- "bad argument #1 ... (string expected, got FILE*)". pcall swallowed that, so
--- reads came back empty and writes silently produced 0-byte files. Go via f:read/f:write.
+-- EdgeTX's io takes the handle as the first arg (io.read(f, n) / io.write(f, s)),
+-- unlike desktop Lua where those are format-only and the handle is f:read/f:write
 local function writeAll(path, content)
   local ok, f = pcall(io.open, path, "w")
   if not ok or not f then return false end
-  local okW = pcall(f.write, f, content)
-  local okC = pcall(f.close, f)
-  return okW and okC
+  local okW = pcall(io.write, f, content)
+  pcall(io.close, f)
+  return okW
 end
 
 local function readAll(path, maxBytes)
@@ -304,7 +311,7 @@ local function readAll(path, maxBytes)
   local total = 0
   local limit = maxBytes or 2048
   while total < limit do
-    local okR, chunk = pcall(f.read, f, math.min(512, limit - total))
+    local okR, chunk = pcall(io.read, f, math.min(512, limit - total))
     if not okR or not chunk or chunk == "" then break end
     chunks[#chunks + 1] = chunk
     total = total + #chunk
@@ -926,12 +933,34 @@ end
 ---------------------------------------------------------------------
 -- APP: NOTEPAD (text editor with touch keyboard)
 ---------------------------------------------------------------------
-local NOTEPAD_KEYS = {
-  "1234567890",
-  "qwertyuiop",
-  "asdfghjkl",
-  "zxcvbnm,.-",
+-- Each row is a pair: lowercase and the capitals it shifts to. string.upper is
+-- ASCII-only, so the two cases are spelled out rather than derived.
+local NOTEPAD_LAYOUTS = {
+  { name = "EN", rows = {
+      { "1234567890", "1234567890" },
+      { "qwertyuiop", "QWERTYUIOP" },
+      { "asdfghjkl",  "ASDFGHJKL" },
+      { "zxcvbnm,.-", "ZXCVBNM,.-" },
+  } },
+  { name = "UA", rows = {
+      { "1234567890",  "1234567890"  },
+      { "йцукенгшщзх", "ЙЦУКЕНГШЩЗХ" },
+      { "фивапролджє", "ФИВАПРОЛДЖЄ" },
+      { "ячсмитьбю.",  "ЯЧСМИТЬБЮ."  },
+  } },
 }
+
+-- #s counts bytes, so a UTF-8 letter has to be sliced by its own lead byte
+local function utf8Chars(s)
+  local out, i = {}, 1
+  while i <= #s do
+    local b = string.byte(s, i)
+    local n = (b >= 0xF0 and 4) or (b >= 0xE0 and 3) or (b >= 0xC0 and 2) or 1
+    out[#out + 1] = string.sub(s, i, i + n - 1)
+    i = i + n
+  end
+  return out
+end
 
 local function npClampCur(st)
   st.cur = clamp(st.cur, 1, #st.text + 1)
@@ -996,23 +1025,31 @@ local function defaultNoteName()
     dt.year or 0, dt.mon or 0, dt.day or 0, dt.hour or 0, dt.min or 0, dt.sec or 0)
 end
 
--- Shared touch keyboard: char rows from NOTEPAD_KEYS plus a caller-supplied special row
+-- Shared touch keyboard: rows from the active NOTEPAD_LAYOUTS entry plus a
+-- caller-supplied special row
 local function npDrawKeys(cx, ky, cw, kh, st, specs)
   st.rects.keys = st.rects.keys or {}
-  local keyH = math.floor(kh / (#NOTEPAD_KEYS + 1))
-  local kw = math.floor(cw / 10)
-  for r = 1, #NOTEPAD_KEYS do
-    local chars = NOTEPAD_KEYS[r]
-    for c = 1, #chars do
+  local rows = NOTEPAD_LAYOUTS[kbLayout].rows
+  local keyH = math.floor(kh / (#rows + 1))
+  -- the key shows what it will insert, so a caps press is legible at a glance
+  local widest = 0
+  local chars = {}
+  for r = 1, #rows do
+    chars[r] = utf8Chars(st.caps and rows[r][2] or rows[r][1])
+    if #chars[r] > widest then widest = #chars[r] end
+  end
+  local kw = math.floor(cw / widest)
+  for r = 1, #rows do
+    for c = 1, #chars[r] do
       local chx = cx + (c - 1) * kw
       local y = ky + (r - 1) * keyH
-      local ch = string.sub(chars, c, c)
+      local ch = chars[r][c]
       drawButton(chx, y, kw - 1, keyH - 1, ch, false, C_BLACK)
       st.rects.keys[#st.rects.keys + 1] = { ch = ch, x = chx, y = y, w = kw - 1, h = keyH - 1 }
     end
   end
-  local sy = ky + #NOTEPAD_KEYS * keyH
-  local sw = math.floor(cw / 5)
+  local sy = ky + #rows * keyH
+  local sw = math.floor(cw / #specs)
   for i, sd in ipairs(specs) do
     local sxx = cx + (i - 1) * sw
     drawButton(sxx, sy, sw - 1, keyH - 1, sd.label, false, C_BLACK)
@@ -1024,7 +1061,7 @@ local function npTapKeys(st, tx, ty)
   for _, k in ipairs(st.rects.keys or {}) do
     if hitRect(tx, ty, k.x, k.y, k.w, k.h) then
       if k.ch then
-        npInsert(st, st.caps and string.upper(k.ch) or k.ch)
+        npInsert(st, k.ch)
       elseif k.fn then
         k.fn()
       end
@@ -1036,7 +1073,9 @@ end
 
 local function npSpecs(st, extra)
   local specs = {
-    { label = st.caps and "Caps*" or "Caps", fn = function() st.caps = not st.caps end },
+    { label = "Caps", fn = function() st.caps = not st.caps end },
+    { label = NOTEPAD_LAYOUTS[kbLayout].name,
+      fn = function() kbLayout = (kbLayout % #NOTEPAD_LAYOUTS) + 1 end },
     { label = "Space", fn = function() npInsert(st, " ") end },
     { label = "Bksp",  fn = function() npBackspace(st) end },
   }
@@ -1143,8 +1182,8 @@ openNotepad = function(path)
       npDrawKeys(cx, kbY, cw, ch - textH - 4, st, specs)
     end,
     onTouch = function(w, event, tx, ty)
-      if event ~= EVT_TOUCH_TAP then return end
       local st = w.state
+      if event ~= EVT_TOUCH_TAP then return end
       if st.rects.up and hitRect(tx, ty, st.rects.up.x, st.rects.up.y, st.rects.up.w, st.rects.up.h) then
         npMoveLine(st, -1)
         return
@@ -1898,6 +1937,7 @@ end
 
 local function drawTaskbar()
   local ty = DESK_H
+  local LANG_TRAY_W = 24
   drawRectFill(0, ty, W, TASKBAR_H, C_FACE)
   drawHLine(0, ty, W, C_WHITE)
 
@@ -1937,10 +1977,17 @@ local function drawTaskbar()
   end
   drawText(clockRect.x + math.floor(clockRect.w / 2), clockRect.y + 4, clkTxt, C_UI_TEXT, SMLSIZE + CENTER)
 
+  -- Keyboard layout tray, just left of the clock
+  local lgX = clockRect.x - LANG_TRAY_W - 3
+  drawBevelBox(lgX, clockRect.y, LANG_TRAY_W, clockRect.h, false, C_FACE)
+  drawText(lgX + math.floor(LANG_TRAY_W / 2), clockRect.y + 4,
+    NOTEPAD_LAYOUTS[kbLayout].name, C_UI_TEXT, SMLSIZE + CENTER)
+
   -- Window buttons on taskbar
   taskbarWinRects = {}
   local areaX = startBtnRect.x + startBtnRect.w + 4
-  local areaW = clockRect.x - areaX - 4
+  -- stop before the layout tray so the two never draw over each other
+  local areaW = lgX - areaX - 4
   if #windows > 0 and areaW > 20 then
     local bw = math.min(92, math.floor((areaW - (#windows - 1) * 2) / #windows))
     for i, win in ipairs(windows) do
@@ -1962,6 +2009,10 @@ local function handleDesktopTouch(event, t)
 
   -- Handle active window dragging & long-press cancel on slide
   if event == EVT_TOUCH_SLIDE then
+    if press and (math.abs(tx - press.x) > 12 or math.abs(ty - press.y) > 12) then
+      press.moved = true
+      pendingTap = nil
+    end
     if iconDrag then
       iconDrag.icon.x = clamp(tx - iconDrag.offX, 2, W - ICON_CELL_W)
       iconDrag.icon.y = clamp(ty - iconDrag.offY, 2, DESK_H - ICON_CELL_H)
@@ -1979,17 +2030,24 @@ local function handleDesktopTouch(event, t)
   end
 
   if event == EVT_TOUCH_BREAK then
+    -- A release that never produced a TAP and never moved is a tap we lost
     dragState = nil
     if iconDrag then
       iconDrag = nil
       saveConfig()
     end
+    if press and not press.moved and not press.tapped and not (holdState and holdState.fired) then
+      pendingTap = { x = press.x, y = press.y, due = getTime() + PENDING_TAP_TICKS }
+    end
+    press = nil
     holdState = nil
     return
   end
 
   if event == EVT_TOUCH_FIRST then
     holdState = nil
+    pendingTap = nil
+    press = { x = tx, y = ty }
     -- Check top-most visible window title bar for drag start
     for i = #windows, 1, -1 do
       local win = windows[i]
@@ -2021,7 +2079,12 @@ local function handleDesktopTouch(event, t)
     return
   end
 
-  if event ~= EVT_TOUCH_TAP then return end
+  if event ~= EVT_TOUCH_TAP then
+    return
+  end
+  -- a real TAP for this gesture cancels anything we queued from its release
+  if press then press.tapped = true end
+  pendingTap = nil
   dragState = nil
   if holdState and holdState.fired then
     holdState = nil
@@ -2227,6 +2290,13 @@ local function run(event, touchState)
   local touch = touchState
   if not touch and lcd and lcd.getTouchState then
     touch = lcd.getTouchState()
+  end
+
+  -- Fire a release we queued because no EVT_TOUCH_TAP came for it
+  if pendingTap and getTime() >= pendingTap.due then
+    local p = pendingTap
+    pendingTap = nil
+    handleDesktopTouch(EVT_TOUCH_TAP, { x = p.x, y = p.y })
   end
 
   -- Running external TOOLS script
