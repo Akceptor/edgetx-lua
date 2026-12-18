@@ -70,9 +70,12 @@ local iconDrag = nil -- { icon, offX, offY } while a desktop icon is being moved
 -- desktop keys off that one event, so the input is dropped in silence. Queue the
 -- release instead and cancel the queue if a real TAP shows up, which keeps a
 -- gesture that does produce a TAP from firing twice.
+-- The queue fires at the top of run(), before that same call dispatches its own
+-- event, so PENDING_TAP_TICKS must stay above the firmware's BREAK->TAP latency
+-- or one gesture fires twice: measured 3-6 ticks with TOOLS/EventProbe.lua.
 local press = nil     -- { x, y, moved, tapped } for the gesture in progress
 local pendingTap = nil -- { x, y, due } queued release-as-tap
-local PENDING_TAP_TICKS = 6
+local PENDING_TAP_TICKS = 10
 local DESKTOP_ICONS -- desktop icons; positions persisted in config
 
 -- Page>/< focus-switch events; raw codes measured with TOOLS/EventProbe.lua
@@ -280,6 +283,12 @@ local function getFileSize(fullPath)
     return st.size
   end
   return nil
+end
+
+local function playWavItem(path)
+  local ok = pcall(playFile, path)
+  if not ok then setStatus("playFile failed", 150) end
+  return ok
 end
 
 ---------------------------------------------------------------------
@@ -823,6 +832,10 @@ openMyRadio = function(initialPath)
           local ow = math.max(56, math.min(90, math.floor(cw * 0.18)))
           drawButton(bx, ay, ow, BTN_H, "Open", false, C_NAVY)
           st.rects.actEdit = { x = bx, y = ay, w = ow, h = BTN_H }
+        elseif ext == "wav" then
+          local pw = math.max(56, math.min(90, math.floor(cw * 0.18)))
+          drawButton(bx, ay, pw, BTN_H, "Play", false, C_GREEN)
+          st.rects.actPlay = { x = bx, y = ay, w = pw, h = BTN_H }
         else
           drawText(cx + 4, ay + 4, fitText(selItem.name, cw - 8, SMLSIZE), C_DARK, SMLSIZE)
         end
@@ -875,6 +888,12 @@ openMyRadio = function(initialPath)
         return
       end
 
+      if r.actPlay and hitRect(tx, ty, r.actPlay.x, r.actPlay.y, r.actPlay.w, r.actPlay.h) then
+        local item = st.entries[st.selected]
+        if item then playWavItem(item.path) end
+        return
+      end
+
       if r.rows then
         for _, rr in ipairs(r.rows) do
           if hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
@@ -920,6 +939,8 @@ openMyRadio = function(initialPath)
             setStatus("Wallpaper updated")
           elseif isTextExt(getExt(item.name)) then
             openNotepad(item.path)
+          elseif getExt(item.name) == "wav" then
+            playWavItem(item.path)
           end
         end
       end
@@ -1107,6 +1128,7 @@ openSoundsApp = function()
       drawBevelBox(cx, listY, listW, listH, false, C_WHITE)
       local rowH = 16
       local visibleRows = math.max(1, math.floor((listH - 4) / rowH))
+      st.visibleRows = visibleRows
       local maxScroll = math.max(0, #st.entries - visibleRows)
       st.scroll = clamp(st.scroll, 0, maxScroll)
       st.rects.scrollUp = { x = cx + listW + 2, y = listY, w = scrollW, h = math.floor(listH / 2) - 1 }
@@ -1251,6 +1273,24 @@ openSoundsApp = function()
             soundsPlay(st, st.entries[row.idx])
             return
           end
+        end
+      end
+    end,
+    -- Wheel events reach windows through onEvent, not onTouch
+    onEvent = function(w, event)
+      local st = w.state
+      local n = #st.entries
+      if n == 0 then return end
+      local vis = st.visibleRows or 4
+      if EVT_VIRTUAL_NEXT and event == EVT_VIRTUAL_NEXT then
+        st.selected = st.selected and math.min(n, st.selected + 1) or 1
+        if st.selected > st.scroll + vis then
+          st.scroll = st.selected - vis
+        end
+      elseif EVT_VIRTUAL_PREV and event == EVT_VIRTUAL_PREV then
+        st.selected = st.selected and math.max(1, st.selected - 1) or 1
+        if st.selected - 1 < st.scroll then
+          st.scroll = math.max(0, st.selected - 1)
         end
       end
     end,
@@ -2621,11 +2661,38 @@ local function run(event, touchState)
   if pendingTap and getTime() >= pendingTap.due then
     local p = pendingTap
     pendingTap = nil
-    handleDesktopTouch(EVT_TOUCH_TAP, { x = p.x, y = p.y })
+    if activeChild then
+      -- While a child script runs, a queued tap only owns the [X] pill
+      if hitRect(p.x, p.y, W - 30, 2, 28, 16) then
+        activeChild = nil
+      end
+    else
+      handleDesktopTouch(EVT_TOUCH_TAP, { x = p.x, y = p.y })
+    end
   end
 
   -- Running external TOOLS script
   if activeChild then
+    -- The firmware only emits EVT_TOUCH_TAP for gestures it classifies as a
+    -- tap; an unclassified press arrives as FIRST..BREAK with no TAP (same
+    -- family as the desktop dead-touch fix). Track the gesture here so a
+    -- release that never produced a TAP can still close the child via the
+    -- pill once the queued tap is dispatched at the top of run().
+    if event == EVT_TOUCH_FIRST and touch and touch.x and touch.y then
+      press = { x = touch.x, y = touch.y }
+    elseif event == EVT_TOUCH_SLIDE and press and touch then
+      if math.abs(touch.x - press.x) > 12 or math.abs(touch.y - press.y) > 12 then
+        press.moved = true
+        pendingTap = nil
+      end
+    elseif event == EVT_TOUCH_TAP and press then
+      press.tapped = true
+    elseif event == EVT_TOUCH_BREAK then
+      if press and not press.moved and not press.tapped then
+        pendingTap = { x = press.x, y = press.y, due = getTime() + PENDING_TAP_TICKS }
+      end
+      press = nil
+    end
     -- Top-right [X] return pill tap check
     if event == EVT_TOUCH_TAP and touch and touch.x and touch.y then
       if hitRect(touch.x, touch.y, W - 30, 2, 28, 16) then
