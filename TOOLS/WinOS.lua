@@ -65,6 +65,14 @@ local windows = {} -- ordered back-to-front; also taskbar order
 local focusedWin = nil -- Page>/< focus, independent of taskbar order
 local dragState = nil -- { win, offX, offY }
 local iconDrag = nil -- { icon, offX, offY } while a desktop icon is being moved
+-- EdgeTX reports EVT_TOUCH_TAP only for a gesture it classifies as a tap; a
+-- press it does not classify arrives as FIRST..BREAK with no TAP, and the whole
+-- desktop keys off that one event, so the input is dropped in silence. Queue the
+-- release instead and cancel the queue if a real TAP shows up, which keeps a
+-- gesture that does produce a TAP from firing twice.
+local press = nil     -- { x, y, moved, tapped } for the gesture in progress
+local pendingTap = nil -- { x, y, due } queued release-as-tap
+local PENDING_TAP_TICKS = 6
 local DESKTOP_ICONS -- desktop icons; positions persisted in config
 
 -- Page>/< focus-switch events; raw codes measured with TOOLS/EventProbe.lua
@@ -75,7 +83,6 @@ local TELEM_MIN_EVT = 524 -- Telem key: minimize focused window
 local activeChild = nil -- { name, mod } when running external tool
 local statusMessage = nil
 local statusUntil = 0
-
 local EVT_NAMES = {
   "EVT_VIRTUAL_NEXT", "EVT_VIRTUAL_PREV", "EVT_VIRTUAL_UP", "EVT_VIRTUAL_DOWN",
   "EVT_VIRTUAL_LEFT", "EVT_VIRTUAL_RIGHT", "EVT_VIRTUAL_INC", "EVT_VIRTUAL_DEC",
@@ -275,6 +282,12 @@ local function getFileSize(fullPath)
   return nil
 end
 
+local function playWavItem(path)
+  local ok = pcall(playFile, path)
+  if not ok then setStatus("playFile failed", 150) end
+  return ok
+end
+
 ---------------------------------------------------------------------
 -- WALLPAPER MANAGEMENT
 ---------------------------------------------------------------------
@@ -286,12 +299,14 @@ local BUILTIN_THEMES = {
   "Matrix",
 }
 
+-- EdgeTX's io takes the handle as the first arg (io.read(f, n) / io.write(f, s)),
+-- unlike desktop Lua where those are format-only and the handle is f:read/f:write
 local function writeAll(path, content)
   local ok, f = pcall(io.open, path, "w")
   if not ok or not f then return false end
-  pcall(io.write, f, content)
+  local okW = pcall(io.write, f, content)
   pcall(io.close, f)
-  return true
+  return okW
 end
 
 local function readAll(path, maxBytes)
@@ -599,6 +614,7 @@ local openWallpaperApp
 local openAboutApp
 local openKeysApp
 local openNotepad
+local openSoundsApp
 local showMessageBox
 
 ---------------------------------------------------------------------
@@ -813,6 +829,10 @@ openMyRadio = function(initialPath)
           local ow = math.max(56, math.min(90, math.floor(cw * 0.18)))
           drawButton(bx, ay, ow, BTN_H, "Open", false, C_NAVY)
           st.rects.actEdit = { x = bx, y = ay, w = ow, h = BTN_H }
+        elseif ext == "wav" then
+          local pw = math.max(56, math.min(90, math.floor(cw * 0.18)))
+          drawButton(bx, ay, pw, BTN_H, "Play", false, C_GREEN)
+          st.rects.actPlay = { x = bx, y = ay, w = pw, h = BTN_H }
         else
           drawText(cx + 4, ay + 4, fitText(selItem.name, cw - 8, SMLSIZE), C_DARK, SMLSIZE)
         end
@@ -865,6 +885,12 @@ openMyRadio = function(initialPath)
         return
       end
 
+      if r.actPlay and hitRect(tx, ty, r.actPlay.x, r.actPlay.y, r.actPlay.w, r.actPlay.h) then
+        local item = st.entries[st.selected]
+        if item then playWavItem(item.path) end
+        return
+      end
+
       if r.rows then
         for _, rr in ipairs(r.rows) do
           if hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
@@ -910,6 +936,8 @@ openMyRadio = function(initialPath)
             setStatus("Wallpaper updated")
           elseif isTextExt(getExt(item.name)) then
             openNotepad(item.path)
+          elseif getExt(item.name) == "wav" then
+            playWavItem(item.path)
           end
         end
       end
@@ -921,6 +949,356 @@ openMyRadio = function(initialPath)
 end
 
 ---------------------------------------------------------------------
+-- APP: SOUNDS (WAV player, WMP98-style)
+---------------------------------------------------------------------
+local function scanWavFiles()
+  local found = {}
+  local function addDir(d, recurseDirs)
+    for _, name in ipairs(safeDir(d)) do
+      local fp = joinPath(d, name)
+      if isDirEntry(fp) then
+        if recurseDirs then addDir(fp, false) end
+      elseif getExt(name) == "wav" then
+        found[#found + 1] = { path = fp, name = name, size = getFileSize(fp) }
+      end
+    end
+  end
+  addDir("/", false)
+  addDir("/SOUNDS", true)
+  table.sort(found, function(a, b) return string.lower(a.name) < string.lower(b.name) end)
+  if #found > 200 then
+    local trimmed = {}
+    for i = 1, 200 do trimmed[i] = found[i] end
+    found = trimmed
+  end
+  return found
+end
+
+local function wavLe32(s, i)
+  local a, b, c, d = string.byte(s, i, i + 3)
+  if not a then return nil end
+  return a + b * 256 + c * 65536 + d * 16777216
+end
+
+-- Duration comes from the data chunk: dataSize / byteRate. The firmware's
+-- binary-read behaviour is unverified, so every step is pcall-guarded and a
+-- failure just means "--:--" in the UI. No f:seek() here: io.read of the
+-- skipped chunk is the only skip primitive we can rely on.
+local function parseWavDuration(path)
+  local f
+  local ok = pcall(function() f = io.open(path, "rb") end)
+  if not ok or not f then
+    ok = pcall(function() f = io.open(path, "r") end)
+  end
+  if not ok or not f then return nil end
+  local dur
+  pcall(function()
+    local riff = io.read(f, 12)
+    if not riff or #riff < 12 then return end
+    if string.sub(riff, 1, 4) ~= "RIFF" or string.sub(riff, 9, 12) ~= "WAVE" then return end
+    local byteRate, dataSize
+    while true do
+      local ch = io.read(f, 8)
+      if not ch or #ch < 8 then return end
+      local cid = string.sub(ch, 1, 4)
+      local csz = wavLe32(ch, 5)
+      if not csz or csz > 65536 then return end
+      if cid == "fmt " then
+        if csz < 16 or csz > 256 then return end
+        local fmt = io.read(f, csz)
+        if not fmt or #fmt < 16 then return end
+        local tag = string.byte(fmt, 1) + string.byte(fmt, 2) * 256
+        if tag ~= 1 then return end
+        byteRate = wavLe32(fmt, 9)
+      elseif cid == "data" then
+        dataSize = csz
+        break
+      else
+        io.read(f, csz)
+      end
+    end
+    if byteRate and byteRate > 0 and dataSize then
+      dur = dataSize / byteRate
+    end
+  end)
+  pcall(function() io.close(f) end)
+  return dur
+end
+
+local function fmtWavSec(s)
+  if not s then return "--:--" end
+  s = math.floor(s + 0.5)
+  return string.format("%02d:%02d", math.floor(s / 60), s % 60)
+end
+
+-- dir +1 = points right (left-aligned rows), dir -1 = points left
+local function drawGlyphTri(x, y, w, h, col, dir)
+  local mid = (h - 1) / 2
+  for r = 0, h - 1 do
+    local ww = math.max(1, math.floor(w * (1 - math.abs(r - mid) / (mid + 0.5))))
+    if dir > 0 then
+      drawRectFill(x, y + r, ww, 1, col)
+    else
+      drawRectFill(x + w - ww, y + r, ww, 1, col)
+    end
+  end
+end
+
+local function drawGlyphPause(x, y, h, col)
+  drawRectFill(x, y, 3, h, col)
+  drawRectFill(x + 5, y, 3, h, col)
+end
+
+local function drawGlyphStop(x, y, h, col)
+  drawRectFill(x, y, h, h, col)
+end
+
+-- Input is blocked while the firmware plays: it has no stop API and no
+-- playback-state query, so the only honest control is a time-based guard.
+local function soundsExpire(st)
+  if st.playing and getTime() >= st.playing.untilTick then
+    st.playing = nil
+  end
+end
+
+local function soundsPlay(st, item)
+  soundsExpire(st)
+  if st.playing then
+    setStatus("Already playing", 100)
+    return
+  end
+  if not item then return end
+  local dur = parseWavDuration(item.path)
+  local startTick = getTime()
+  local ok = pcall(playFile, item.path, st.vol)
+  if not ok then
+    setStatus("playFile failed", 150)
+    return
+  end
+  st.playing = {
+    path = item.path,
+    name = item.name,
+    dur = dur,
+    startTick = startTick,
+    untilTick = startTick + (dur and (math.floor(dur * 100) + 200) or 3000),
+  }
+end
+
+openSoundsApp = function()
+  local fw = math.min(math.floor(W * 0.82), W - 16)
+  local fh = math.min(math.floor(DESK_H * 0.90), DESK_H - 12)
+  local win = openWindow({
+    id = "sounds",
+    title = "M.Player",
+    w = fw,
+    h = fh,
+    x = math.floor(W * 0.0875),
+    y = math.floor(DESK_H * 0.049),
+    state = {
+      entries = {},
+      scroll = 0,
+      selected = nil,
+      rects = {},
+      vol = 3,
+      playing = nil,
+    },
+    draw = function(w, cx, cy, cw, ch)
+      local st = w.state
+      soundsExpire(st)
+      st.rects = {}
+
+      -- Toolbar
+      drawButton(cx, cy + 2, 56, BTN_H, "Scan", false, C_BLACK)
+      st.rects.scan = { x = cx, y = cy + 2, w = 56, h = BTN_H }
+      drawText(cx + 62, cy + 6, string.format("%d WAV files", #st.entries), C_DARK, SMLSIZE)
+
+      local panelH = 44
+      local vizH = 34
+      local listY = cy + BTN_H + 5
+      local panelY = cy + ch - panelH
+      local vizY = panelY - 2 - vizH
+      local listH = vizY - 2 - listY
+
+      -- File list
+      local scrollW = 22
+      local listW = cw - scrollW - 2
+      drawBevelBox(cx, listY, listW, listH, false, C_WHITE)
+      local rowH = 16
+      local visibleRows = math.max(1, math.floor((listH - 4) / rowH))
+      st.visibleRows = visibleRows
+      local maxScroll = math.max(0, #st.entries - visibleRows)
+      st.scroll = clamp(st.scroll, 0, maxScroll)
+      st.rects.scrollUp = { x = cx + listW + 2, y = listY, w = scrollW, h = math.floor(listH / 2) - 1 }
+      st.rects.scrollDn = { x = cx + listW + 2, y = listY + math.floor(listH / 2) + 1, w = scrollW, h = math.floor(listH / 2) - 1 }
+      drawButton(st.rects.scrollUp.x, st.rects.scrollUp.y, scrollW, st.rects.scrollUp.h, "^", false, C_BLACK)
+      drawButton(st.rects.scrollDn.x, st.rects.scrollDn.y, scrollW, st.rects.scrollDn.h, "v", false, C_BLACK)
+
+      st.rects.rows = {}
+      if #st.entries == 0 then
+        drawText(cx + 8, listY + 8, "(no WAV files on SD card)", C_SHADOW, SMLSIZE)
+      else
+        for i = 1, visibleRows do
+          local idx = st.scroll + i
+          local item = st.entries[idx]
+          if not item then break end
+          local ry = listY + 2 + (i - 1) * rowH
+          local isSel = (st.selected == idx)
+          local isPlay = st.playing and st.playing.path == item.path
+          if isSel or isPlay then
+            drawRectFill(cx + 2, ry, listW - 4, rowH, C_NAVY)
+          end
+          local col = (isSel or isPlay) and C_WHITE or C_BLACK
+          drawText(cx + 6, ry + 2, fitText(item.name, listW - 44, SMLSIZE), col, SMLSIZE)
+          if item.size then
+            local szStr = item.size >= 1024 and string.format("%dK", math.floor(item.size / 1024)) or (tostring(item.size) .. "B")
+            drawText(cx + listW - 8, ry + 2, szStr, (isSel or isPlay) and C_WHITE or C_SHADOW, SMLSIZE + RIGHT)
+          end
+          st.rects.rows[#st.rects.rows + 1] = { idx = idx, x = cx + 2, y = ry, w = listW - 4, h = rowH }
+        end
+      end
+
+      -- Visualization: waving Windows logo idle, spectrum bars while playing
+      drawRectFill(cx, vizY, cw, vizH, C_BLACK)
+      local t = getTime()
+      if st.playing then
+        local n = 14
+        local slotW = math.floor(cw / n)
+        local maxH = vizH - 6
+        for i = 1, n do
+          local v = (0.5 + 0.5 * math.sin(t * 0.11 + i * 1.7)) * (0.5 + 0.5 * math.sin(t * 0.043 + i * 0.6))
+          local bh = math.max(2, math.floor(maxH * v))
+          local frac = bh / maxH
+          local col = frac > 0.66 and C_RED or (frac > 0.33 and C_YELLOW or C_GREEN)
+          drawRectFill(cx + (i - 1) * slotW + 2, vizY + vizH - 2 - bh, slotW - 4, bh, col)
+        end
+      else
+        local tile, gap = 12, 2
+        local total = tile * 2 + gap
+        local ox = cx + math.floor((cw - total) / 2)
+        local oy = vizY + math.floor((vizH - total) / 2)
+        local tiles = {
+          { C_RED, 0, 0 }, { C_GREEN, tile + gap, 0 },
+          { C_BLUE, 0, tile + gap }, { C_YELLOW, tile + gap, tile + gap },
+        }
+        for _, tl in ipairs(tiles) do
+          for r = 0, tile - 1 do
+            local off = math.floor(math.sin((r + t * 0.15) * 0.35) * 2)
+            drawRectFill(ox + tl[2] + off, oy + tl[3] + r, tile, 1, tl[1])
+          end
+        end
+      end
+
+      -- Control panel
+      local sel = st.selected and st.entries[st.selected] or nil
+      local title = st.playing and st.playing.name or (sel and sel.name or "(nothing selected)")
+      local elapsed = st.playing and math.floor((getTime() - st.playing.startTick) / 100) or 0
+      drawText(cx + 4, panelY + 2, fitText(title, cw - 96, SMLSIZE), C_BLACK, SMLSIZE)
+      drawText(cx + cw - 4, panelY + 2,
+        fmtWavSec(elapsed) .. "/" .. fmtWavSec(st.playing and st.playing.dur),
+        C_DARK, SMLSIZE + RIGHT)
+
+      local pbY = panelY + 15
+      drawBevelBox(cx + 4, pbY, cw - 8, 6, false, C_LIGHT)
+      if st.playing and st.playing.dur then
+        local frac = clamp((getTime() - st.playing.startTick) / 100 / st.playing.dur, 0, 1)
+        drawRectFill(cx + 5, pbY + 1, math.floor((cw - 10) * frac), 4, C_GREEN)
+      end
+
+      local trY = panelY + 25
+      local trH = 17
+      local bw = 24
+      local gx = cx + 4
+      -- [<<] disabled: firmware has no stop/seek/pause API
+      drawBevelBox(gx, trY, bw, trH, false, C_FACE)
+      drawGlyphTri(gx + 6, trY + 4, 8, 9, C_SHADOW, -1)
+      drawRectFill(gx + 15, trY + 4, 2, 9, C_SHADOW)
+      gx = gx + bw + 2
+      -- [>] play selection
+      drawButton(gx, trY, bw, trH, "", false, C_BLACK)
+      drawGlyphTri(gx + 8, trY + 4, 9, 9, C_GREEN, 1)
+      st.rects.play = { x = gx, y = trY, w = bw, h = trH }
+      gx = gx + bw + 2
+      -- [||] disabled
+      drawBevelBox(gx, trY, bw, trH, false, C_FACE)
+      drawGlyphPause(gx + 7, trY + 4, 9, C_SHADOW)
+      gx = gx + bw + 2
+      -- [] disabled
+      drawBevelBox(gx, trY, bw, trH, false, C_FACE)
+      drawGlyphStop(gx + 7, trY + 4, 9, C_SHADOW)
+
+      local vsW = 64
+      local vsX = cx + cw - vsW - 6
+      drawRectFill(vsX - 12, trY + 5, 4, 7, C_BLACK)
+      drawGlyphTri(vsX - 8, trY + 3, 8, 11, C_BLACK, 1)
+      drawRectFill(vsX, trY + 7, vsW, 2, C_SHADOW)
+      local kx = vsX + math.floor((st.vol - 1) / 4 * (vsW - 6))
+      drawBevelBox(kx, trY + 2, 6, 12, true, C_FACE)
+      st.rects.vol = { x = vsX - 12, y = trY, w = vsW + 12, h = trH, vx = vsX, vw = vsW }
+    end,
+    onTouch = function(w, event, tx, ty)
+      local st = w.state
+      local r = st.rects
+      if event == EVT_TOUCH_SLIDE or event == EVT_TOUCH_TAP then
+        if r.vol and hitRect(tx, ty, r.vol.x, r.vol.y, r.vol.w, r.vol.h) then
+          st.vol = clamp(1 + math.floor((tx - r.vol.vx) / (r.vol.vw - 6) * 4 + 0.5), 1, 5)
+          return
+        end
+      end
+      if event ~= EVT_TOUCH_TAP then return end
+      if r.scan and hitRect(tx, ty, r.scan.x, r.scan.y, r.scan.w, r.scan.h) then
+        st.entries = scanWavFiles()
+        st.selected = nil
+        st.scroll = 0
+        return
+      end
+      if r.scrollUp and hitRect(tx, ty, r.scrollUp.x, r.scrollUp.y, r.scrollUp.w, r.scrollUp.h) then
+        st.scroll = clamp(st.scroll - 1, 0, math.max(0, #st.entries - 1))
+        return
+      end
+      if r.scrollDn and hitRect(tx, ty, r.scrollDn.x, r.scrollDn.y, r.scrollDn.w, r.scrollDn.h) then
+        st.scroll = st.scroll + 1
+        return
+      end
+      if r.play and hitRect(tx, ty, r.play.x, r.play.y, r.play.w, r.play.h) then
+        soundsPlay(st, st.selected and st.entries[st.selected] or nil)
+        return
+      end
+      if r.rows then
+        for _, row in ipairs(r.rows) do
+          if hitRect(tx, ty, row.x, row.y, row.w, row.h) then
+            st.selected = row.idx
+            soundsPlay(st, st.entries[row.idx])
+            return
+          end
+        end
+      end
+    end,
+    -- Wheel events reach windows through onEvent, not onTouch
+    onEvent = function(w, event)
+      local st = w.state
+      local n = #st.entries
+      if n == 0 then return end
+      local vis = st.visibleRows or 4
+      if EVT_VIRTUAL_NEXT and event == EVT_VIRTUAL_NEXT then
+        st.selected = st.selected and math.min(n, st.selected + 1) or 1
+        if st.selected > st.scroll + vis then
+          st.scroll = st.selected - vis
+        end
+      elseif EVT_VIRTUAL_PREV and event == EVT_VIRTUAL_PREV then
+        st.selected = st.selected and math.max(1, st.selected - 1) or 1
+        if st.selected - 1 < st.scroll then
+          st.scroll = math.max(0, st.selected - 1)
+        end
+      end
+    end,
+  })
+  if #win.state.entries == 0 then
+    win.state.entries = scanWavFiles()
+  end
+  return win
+end
+
+---------------------------------------------------------------------
 -- APP: NOTEPAD (text editor with touch keyboard)
 ---------------------------------------------------------------------
 local NOTEPAD_KEYS = {
@@ -928,6 +1306,15 @@ local NOTEPAD_KEYS = {
   "qwertyuiop",
   "asdfghjkl",
   "zxcvbnm,.-",
+}
+
+-- The capitals each key shifts to. All Latin here, so this could be string.upper,
+-- but spelling it out keeps the two rows visibly in step.
+local NOTEPAD_KEYS_CAPS = {
+  "1234567890",
+  "QWERTYUIOP",
+  "ASDFGHJKL",
+  "ZXCVBNM,.-",
 }
 
 local function npClampCur(st)
@@ -993,13 +1380,14 @@ local function defaultNoteName()
     dt.year or 0, dt.mon or 0, dt.day or 0, dt.hour or 0, dt.min or 0, dt.sec or 0)
 end
 
--- Shared touch keyboard: char rows from NOTEPAD_KEYS plus a caller-supplied special row
+-- Shared touch keyboard: char rows plus a caller-supplied special row
 local function npDrawKeys(cx, ky, cw, kh, st, specs)
   st.rects.keys = st.rects.keys or {}
   local keyH = math.floor(kh / (#NOTEPAD_KEYS + 1))
+  -- the key shows what it will insert, so a caps press is legible at a glance
   local kw = math.floor(cw / 10)
   for r = 1, #NOTEPAD_KEYS do
-    local chars = NOTEPAD_KEYS[r]
+    local chars = st.caps and NOTEPAD_KEYS_CAPS[r] or NOTEPAD_KEYS[r]
     for c = 1, #chars do
       local chx = cx + (c - 1) * kw
       local y = ky + (r - 1) * keyH
@@ -1009,7 +1397,7 @@ local function npDrawKeys(cx, ky, cw, kh, st, specs)
     end
   end
   local sy = ky + #NOTEPAD_KEYS * keyH
-  local sw = math.floor(cw / 5)
+  local sw = math.floor(cw / #specs)
   for i, sd in ipairs(specs) do
     local sxx = cx + (i - 1) * sw
     drawButton(sxx, sy, sw - 1, keyH - 1, sd.label, false, C_BLACK)
@@ -1021,7 +1409,7 @@ local function npTapKeys(st, tx, ty)
   for _, k in ipairs(st.rects.keys or {}) do
     if hitRect(tx, ty, k.x, k.y, k.w, k.h) then
       if k.ch then
-        npInsert(st, st.caps and string.upper(k.ch) or k.ch)
+        npInsert(st, k.ch)
       elseif k.fn then
         k.fn()
       end
@@ -1033,7 +1421,7 @@ end
 
 local function npSpecs(st, extra)
   local specs = {
-    { label = st.caps and "Caps*" or "Caps", fn = function() st.caps = not st.caps end },
+    { label = "Caps", fn = function() st.caps = not st.caps end },
     { label = "Space", fn = function() npInsert(st, " ") end },
     { label = "Bksp",  fn = function() npBackspace(st) end },
   }
@@ -1095,10 +1483,19 @@ openNotepad = function(path)
       for i = 1, rows do
         local ln = lines[st.scroll + i]
         if not ln then break end
-        -- scroll the line sideways when the cursor is past the right edge
-        local colOff = (st.scroll + i == st.curLine and st.curCol - 1 >= maxChars) and (st.curCol - maxChars) or 0
-        local txt = string.sub(ln, colOff + 1, colOff + maxChars)
-        if st.scroll + i == st.curLine then txt = txt .. "|" end
+        local isCur = (st.scroll + i == st.curLine)
+        -- keep the caret's column inside the visible window
+        local colOff = isCur and math.max(0, st.curCol - maxChars) or 0
+        local txt
+        if isCur then
+          -- draw the line in two slices with the caret between them, so it sits at
+          -- the insert point instead of after the last visible char
+          local head = (st.curCol - 1 >= colOff + 1) and string.sub(ln, colOff + 1, st.curCol - 1) or ""
+          local tail = string.sub(ln, st.curCol, colOff + maxChars - 1)
+          txt = head .. "|" .. tail
+        else
+          txt = string.sub(ln, colOff + 1, colOff + maxChars)
+        end
         drawText(cx + 4, cy + 2 + (i - 1) * rowH, txt, C_BLACK, SMLSIZE)
       end
 
@@ -1131,8 +1528,8 @@ openNotepad = function(path)
       npDrawKeys(cx, kbY, cw, ch - textH - 4, st, specs)
     end,
     onTouch = function(w, event, tx, ty)
-      if event ~= EVT_TOUCH_TAP then return end
       local st = w.state
+      if event ~= EVT_TOUCH_TAP then return end
       if st.rects.up and hitRect(tx, ty, st.rects.up.x, st.rects.up.y, st.rects.up.w, st.rects.up.h) then
         npMoveLine(st, -1)
         return
@@ -1666,6 +2063,7 @@ DESKTOP_ICONS = {
   { id = "doom3d",   label = "Doom3D",   x = iconX(1), y = iconY(0), action = function() openDoom3DApp() end },
   -- appended last: config line 5 stores positions in this order
   { id = "notepad",  label = "Notepad",  x = iconX(2), y = iconY(0), action = function() openNotepad() end },
+  { id = "sounds",   label = "M.Player", x = iconX(2), y = iconY(1), action = function() openSoundsApp() end },
 }
 
 local function drawIconGraphic(id, x, y)
@@ -1702,6 +2100,14 @@ local function drawIconGraphic(id, x, y)
     drawRectFill(ix + 7, iy + 9, 5, 4, C_YELLOW)
     drawRectFill(ix + 16, iy + 9, 5, 4, C_YELLOW)
     drawRectFill(ix + 8, iy + 18, 12, 3, C_WHITE)
+  elseif id == "sounds" then
+    -- Speaker: stacked blocks forming a cone + sound waves
+    drawRectFill(ix + 4, iy + 10, 5, 8, C_DARK)
+    drawRectFill(ix + 9, iy + 6, 4, 16, C_DARK)
+    drawRectFill(ix + 13, iy + 2, 4, 24, C_DARK)
+    drawHLine(ix + 20, iy + 7, 5, C_SHADOW)
+    drawHLine(ix + 22, iy + 12, 5, C_SHADOW)
+    drawHLine(ix + 20, iy + 17, 5, C_SHADOW)
   end
 end
 
@@ -1765,6 +2171,12 @@ local function drawMenuIcon(id, x, y)
     drawRectOutline(x + 1, y + 2, 12, 10, C_BLACK)
     drawRectFill(x + 3, y + 5, 2, 2, C_YELLOW)
     drawRectFill(x + 9, y + 5, 2, 2, C_YELLOW)
+  elseif id == "sounds" then
+    drawRectFill(x + 1, y + 5, 3, 5, C_DARK)
+    drawRectFill(x + 4, y + 3, 3, 9, C_DARK)
+    drawRectFill(x + 7, y + 1, 3, 13, C_DARK)
+    drawHLine(x + 11, y + 4, 3, C_SHADOW)
+    drawHLine(x + 12, y + 8, 3, C_SHADOW)
   end
 end
 
@@ -1796,6 +2208,7 @@ local START_ITEMS = {
   { label = "Calendar",     icon = "calendar",  action = function() openCalendarApp() end },
   { label = "Games      >", icon = "games",     submenu = "games" },
   { label = "Notepad",      icon = "notepad",   action = function() openNotepad() end },
+  { label = "M.Player",     icon = "sounds",    action = function() openSoundsApp() end },
   { label = "Wallpaper",    icon = "wallpaper", action = function() openWallpaperApp() end },
   { label = "About Radio",  icon = "about",     action = function() openAboutApp() end },
   { label = "System     >", icon = "system",    submenu = "system" },
@@ -1950,6 +2363,10 @@ local function handleDesktopTouch(event, t)
 
   -- Handle active window dragging & long-press cancel on slide
   if event == EVT_TOUCH_SLIDE then
+    if press and (math.abs(tx - press.x) > 12 or math.abs(ty - press.y) > 12) then
+      press.moved = true
+      pendingTap = nil
+    end
     if iconDrag then
       iconDrag.icon.x = clamp(tx - iconDrag.offX, 2, W - ICON_CELL_W)
       iconDrag.icon.y = clamp(ty - iconDrag.offY, 2, DESK_H - ICON_CELL_H)
@@ -1962,22 +2379,37 @@ local function handleDesktopTouch(event, t)
       local win = dragState.win
       win.x = clamp(tx - dragState.offX, 2, W - win.w - 2)
       win.y = clamp(ty - dragState.offY, 2, DESK_H - TITLE_H - 2)
+    elseif #windows > 0 then
+      -- Slides with no drag target (gestures started inside a window's
+      -- client area) belong to the focused window, e.g. the M.Player
+      -- volume slider. Window apps guard non-TAP events themselves.
+      local actWin = activeWin()
+      if actWin and not actWin.minimized and actWin.onTouch then
+        actWin.onTouch(actWin, event, tx, ty)
+      end
     end
     return
   end
 
   if event == EVT_TOUCH_BREAK then
+    -- A release that never produced a TAP and never moved is a tap we lost
     dragState = nil
     if iconDrag then
       iconDrag = nil
       saveConfig()
     end
+    if press and not press.moved and not press.tapped and not (holdState and holdState.fired) then
+      pendingTap = { x = press.x, y = press.y, due = getTime() + PENDING_TAP_TICKS }
+    end
+    press = nil
     holdState = nil
     return
   end
 
   if event == EVT_TOUCH_FIRST then
     holdState = nil
+    pendingTap = nil
+    press = { x = tx, y = ty }
     -- Check top-most visible window title bar for drag start
     for i = #windows, 1, -1 do
       local win = windows[i]
@@ -2009,7 +2441,12 @@ local function handleDesktopTouch(event, t)
     return
   end
 
-  if event ~= EVT_TOUCH_TAP then return end
+  if event ~= EVT_TOUCH_TAP then
+    return
+  end
+  -- a real TAP for this gesture cancels anything we queued from its release
+  if press then press.tapped = true end
+  pendingTap = nil
   dragState = nil
   if holdState and holdState.fired then
     holdState = nil
@@ -2217,8 +2654,42 @@ local function run(event, touchState)
     touch = lcd.getTouchState()
   end
 
+  -- Fire a release we queued because no EVT_TOUCH_TAP came for it
+  if pendingTap and getTime() >= pendingTap.due then
+    local p = pendingTap
+    pendingTap = nil
+    if activeChild then
+      -- While a child script runs, a queued tap only owns the [X] pill
+      if hitRect(p.x, p.y, W - 30, 2, 28, 16) then
+        activeChild = nil
+      end
+    else
+      handleDesktopTouch(EVT_TOUCH_TAP, { x = p.x, y = p.y })
+    end
+  end
+
   -- Running external TOOLS script
   if activeChild then
+    -- The firmware only emits EVT_TOUCH_TAP for gestures it classifies as a
+    -- tap; an unclassified press arrives as FIRST..BREAK with no TAP (same
+    -- family as the desktop dead-touch fix). Track the gesture here so a
+    -- release that never produced a TAP can still close the child via the
+    -- pill once the queued tap is dispatched at the top of run().
+    if event == EVT_TOUCH_FIRST and touch and touch.x and touch.y then
+      press = { x = touch.x, y = touch.y }
+    elseif event == EVT_TOUCH_SLIDE and press and touch then
+      if math.abs(touch.x - press.x) > 12 or math.abs(touch.y - press.y) > 12 then
+        press.moved = true
+        pendingTap = nil
+      end
+    elseif event == EVT_TOUCH_TAP and press then
+      press.tapped = true
+    elseif event == EVT_TOUCH_BREAK then
+      if press and not press.moved and not press.tapped then
+        pendingTap = { x = press.x, y = press.y, due = getTime() + PENDING_TAP_TICKS }
+      end
+      press = nil
+    end
     -- Top-right [X] return pill tap check
     if event == EVT_TOUCH_TAP and touch and touch.x and touch.y then
       if hitRect(touch.x, touch.y, W - 30, 2, 28, 16) then
