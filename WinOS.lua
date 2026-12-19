@@ -73,6 +73,8 @@ local iconDrag = nil -- { icon, offX, offY } while a desktop icon is being moved
 -- The queue fires at the top of run(), before that same call dispatches its own
 -- event, so PENDING_TAP_TICKS must stay above the firmware's BREAK->TAP latency
 -- or one gesture fires twice: measured 3-6 ticks with TOOLS/EventProbe.lua.
+-- press outlives BREAK on purpose: it is the only thing that can tell a TAP
+-- still in flight for the gesture we just answered from a genuinely new one
 local press = nil     -- { x, y, moved, tapped } for the gesture in progress
 local pendingTap = nil -- { x, y, due } queued release-as-tap
 local PENDING_TAP_TICKS = 10
@@ -1556,6 +1558,224 @@ openNotepad = function(path)
 end
 
 ---------------------------------------------------------------------
+-- APP: CALCULATOR
+---------------------------------------------------------------------
+-- Keypad rows; a row with a single label is drawn as one full-width key
+local CALC_ROWS = {
+  { "C", "CE", "Bksp", "+/-" },
+  { "7", "8", "9", "/" },
+  { "4", "5", "6", "*" },
+  { "1", "2", "3", "-" },
+  { "%", "0", ".", "+" },
+  { "=" },
+}
+
+local function calcClear(st)
+  st.display = "0"
+  st.acc = nil
+  st.pendingOp = nil
+  st.repeatOp = nil
+  st.repeatOperand = nil
+  st.fresh = true
+  st.err = nil
+end
+
+local function calcShowNum(st, n)
+  st.display = string.format("%.10g", n)
+end
+
+local function calcCompute(a, op, b)
+  if op == "+" then return a + b end
+  if op == "-" then return a - b end
+  if op == "*" then return a * b end
+  if b == 0 then return nil, "Div by zero" end
+  return a / b
+end
+
+-- A failed operation latches until the next key press clears it
+local function calcFail(st, msg)
+  st.err = msg
+  st.acc = nil
+  st.pendingOp = nil
+  st.repeatOp = nil
+  st.repeatOperand = nil
+  st.display = msg
+  st.fresh = true
+end
+
+local function calcDigit(st, d)
+  if st.err then calcClear(st) end
+  if st.fresh then
+    st.display = d
+    st.fresh = false
+  elseif #st.display < 14 then
+    st.display = (st.display == "0") and d or (st.display .. d)
+  end
+end
+
+local function calcDot(st)
+  if st.err then calcClear(st) end
+  if st.fresh then
+    st.display = "0."
+    st.fresh = false
+  elseif not string.find(st.display, ".", 1, true) then
+    st.display = st.display .. "."
+  end
+end
+
+local function calcBackspace(st)
+  if st.err or st.fresh then return end
+  local d = string.sub(st.display, 1, -2)
+  if d == "" or d == "-" then d = "0" end
+  st.display = d
+end
+
+local function calcNegate(st)
+  if st.err then return end
+  if st.display == "0" then return end
+  if string.sub(st.display, 1, 1) == "-" then
+    st.display = string.sub(st.display, 2)
+  else
+    st.display = "-" .. st.display
+  end
+end
+
+-- Windows behaviour: + and - take the percent of the accumulator, * and / of the entry
+local function calcPercent(st)
+  if st.err then return end
+  local v = tonumber(st.display)
+  if not v then return end
+  if st.acc and (st.pendingOp == "+" or st.pendingOp == "-") then
+    v = st.acc * v / 100
+  else
+    v = v / 100
+  end
+  calcShowNum(st, v)
+end
+
+local function calcOperator(st, op)
+  if st.err then return end
+  local b = tonumber(st.display) or 0
+  if st.pendingOp and not st.fresh then
+    local r, err = calcCompute(st.acc, st.pendingOp, b)
+    if not r then
+      calcFail(st, err)
+      return
+    end
+    st.acc = r
+    calcShowNum(st, r)
+  else
+    st.acc = b
+  end
+  st.pendingOp = op
+  st.repeatOp = nil
+  st.repeatOperand = nil
+  st.fresh = true
+end
+
+local function calcEquals(st)
+  if st.err then return end
+  local op, b
+  if st.pendingOp then
+    op = st.pendingOp
+    b = tonumber(st.display)
+  elseif st.repeatOp then
+    -- a second "=" repeats the last operation
+    op = st.repeatOp
+    b = st.repeatOperand
+  else
+    return
+  end
+  if not b then return end
+  local r, err = calcCompute(st.acc, op, b)
+  if not r then
+    calcFail(st, err)
+    return
+  end
+  st.repeatOp = op
+  st.repeatOperand = b
+  st.pendingOp = nil
+  st.acc = r
+  calcShowNum(st, r)
+  st.fresh = true
+end
+
+local function calcKey(st, k)
+  if k == "C" then
+    calcClear(st)
+  elseif k == "CE" then
+    st.display = "0"
+    st.fresh = true
+  elseif k == "Bksp" then
+    calcBackspace(st)
+  elseif k == "+/-" then
+    calcNegate(st)
+  elseif k == "%" then
+    calcPercent(st)
+  elseif k == "=" then
+    calcEquals(st)
+  elseif k == "." then
+    calcDot(st)
+  elseif k == "+" or k == "-" or k == "*" or k == "/" then
+    calcOperator(st, k)
+  else
+    calcDigit(st, k)
+  end
+end
+
+local openCalcApp = function()
+  openWindow({
+    id = "calc",
+    title = "Calculator",
+    w = W - 8,
+    h = DESK_H - 8,
+    x = 4,
+    y = 4,
+    state = { display = "0", acc = nil, pendingOp = nil, repeatOp = nil, repeatOperand = nil, fresh = true, err = nil, rects = { keys = {} } },
+    draw = function(w, cx, cy, cw, ch)
+      local st = w.state
+      st.rects = { keys = {} }
+
+      -- MIDSIZE runs ~20px, so the fixed offset below clipped the value against
+      -- the lower bevel; measure it instead. textSize returns a flat 10 for
+      -- every flag set when lcd.sizeText is absent, hence the floor.
+      local _, valH = textSize("0", MIDSIZE)
+      if valH < 12 then valH = 20 end
+      local dispH = math.max(28, math.floor(ch * 0.25))
+      drawBevelBox(cx, cy, cw, dispH, false, C_WHITE)
+      if st.pendingOp and st.acc and dispH >= valH + 16 then
+        drawText(cx + cw - 6, cy + 3, string.format("%.10g", st.acc) .. " " .. st.pendingOp, C_DARK, SMLSIZE + RIGHT)
+      end
+      drawText(cx + cw - 6, cy + dispH - valH - 4, st.display, C_BLACK, MIDSIZE + RIGHT)
+
+      local ky = cy + dispH + 4
+      local keyH = math.max(12, math.floor((ch - dispH - 4) / #CALC_ROWS))
+      local keyW = math.floor(cw / 4)
+      for r = 1, #CALC_ROWS do
+        local row = CALC_ROWS[r]
+        for c = 1, #row do
+          local label = row[c]
+          local kx = cx + (c - 1) * keyW
+          local kw = (#row == 1) and (cw - 2) or (keyW - 1)
+          local yy = ky + (r - 1) * keyH
+          drawButton(kx, yy, kw, keyH - 1, label, false, C_BLACK)
+          st.rects.keys[#st.rects.keys + 1] = { key = label, x = kx, y = yy, w = kw, h = keyH - 1 }
+        end
+      end
+    end,
+    onTouch = function(w, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      for _, k in ipairs(w.state.rects.keys or {}) do
+        if hitRect(tx, ty, k.x, k.y, k.w, k.h) then
+          calcKey(w.state, k.key)
+          return
+        end
+      end
+    end,
+  })
+end
+
+---------------------------------------------------------------------
 -- APP: TOOLS RUNNER
 ---------------------------------------------------------------------
 local function scanToolsScripts(st)
@@ -2067,6 +2287,7 @@ DESKTOP_ICONS = {
   -- appended last: config line 5 stores positions in this order
   { id = "notepad",  label = "Notepad",  x = iconX(2), y = iconY(0), action = function() openNotepad() end },
   { id = "sounds",   label = "M.Player", x = iconX(2), y = iconY(1), action = function() openSoundsApp() end },
+  { id = "calc",     label = "Calc",     x = iconX(2), y = iconY(2), action = function() openCalcApp() end },
 }
 
 local function drawIconGraphic(id, x, y)
@@ -2111,6 +2332,16 @@ local function drawIconGraphic(id, x, y)
     drawHLine(ix + 20, iy + 7, 5, C_SHADOW)
     drawHLine(ix + 22, iy + 12, 5, C_SHADOW)
     drawHLine(ix + 20, iy + 17, 5, C_SHADOW)
+  elseif id == "calc" then
+    -- Calculator: body, screen, key pad
+    drawRectFill(ix + 3, iy + 2, 22, 26, C_FACE)
+    drawRectOutline(ix + 3, iy + 2, 22, 26, C_BLACK)
+    drawRectFill(ix + 6, iy + 5, 16, 6, C_GREEN)
+    for kr = 0, 2 do
+      for kc = 0, 2 do
+        drawRectFill(ix + 6 + kc * 6, iy + 14 + kr * 4, 4, 3, C_DARK)
+      end
+    end
   end
 end
 
@@ -2180,6 +2411,12 @@ local function drawMenuIcon(id, x, y)
     drawRectFill(x + 7, y + 1, 3, 13, C_DARK)
     drawHLine(x + 11, y + 4, 3, C_SHADOW)
     drawHLine(x + 12, y + 8, 3, C_SHADOW)
+  elseif id == "calc" then
+    drawRectFill(x + 2, y + 1, 10, 12, C_FACE)
+    drawRectOutline(x + 2, y + 1, 10, 12, C_BLACK)
+    drawRectFill(x + 4, y + 3, 6, 3, C_GREEN)
+    drawRectFill(x + 4, y + 8, 2, 2, C_BLACK)
+    drawRectFill(x + 8, y + 8, 2, 2, C_BLACK)
   end
 end
 
@@ -2211,6 +2448,7 @@ local START_ITEMS = {
   { label = "Calendar",     icon = "calendar",  action = function() openCalendarApp() end },
   { label = "Games      >", icon = "games",     submenu = "games" },
   { label = "Notepad",      icon = "notepad",   action = function() openNotepad() end },
+  { label = "Calculator",   icon = "calc", action = function() openCalcApp() end },
   { label = "M.Player",     icon = "sounds",    action = function() openSoundsApp() end },
   { label = "Wallpaper",    icon = "wallpaper", action = function() openWallpaperApp() end },
   { label = "About Radio",  icon = "about",     action = function() openAboutApp() end },
@@ -2228,7 +2466,8 @@ local clockRect = { x = W - 62, y = DESK_H + 3, w = 59, h = TASKBAR_H - 6 }
 local function drawStartMenu()
   if not startOpen then return end
   local menuW = 148
-  local itemH = 22
+  -- 480x272 fits only 10 items at 22px; shrink the pitch as the menu grows
+  local itemH = math.min(22, math.floor((DESK_H - 8) / #START_ITEMS))
   local menuH = #START_ITEMS * itemH + 8
   local mx = 2
   local my = DESK_H - menuH
@@ -2404,7 +2643,8 @@ local function handleDesktopTouch(event, t)
     if press and not press.moved and not press.tapped and not (holdState and holdState.fired) then
       pendingTap = { x = press.x, y = press.y, due = getTime() + PENDING_TAP_TICKS }
     end
-    press = nil
+    -- press is deliberately NOT cleared here: a TAP still in flight belongs to
+    -- this gesture, and clearing it would let that TAP fire a second time
     holdState = nil
     return
   end
@@ -2445,6 +2685,16 @@ local function handleDesktopTouch(event, t)
   end
 
   if event ~= EVT_TOUCH_TAP then
+    return
+  end
+  -- A TAP for a gesture we already answered is a repeat, not a new tap: either
+  -- the release we synthesized from its BREAK, or a second TAP from panel
+  -- jitter. Only the gesture's own press identifies it, so a deliberate re-tap
+  -- -- which always opens with a new FIRST -- is never swallowed.
+  if press and press.tapped
+     and math.abs(tx - press.x) <= 12 and math.abs(ty - press.y) <= 12 then
+    press = nil
+    pendingTap = nil
     return
   end
   -- a real TAP for this gesture cancels anything we queued from its release
