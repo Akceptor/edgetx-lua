@@ -79,7 +79,8 @@ local press = nil     -- { x, y, moved, tapped } for the gesture in progress
 local pendingTap = nil -- { x, y, due } queued release-as-tap
 local PENDING_TAP_TICKS = 10
 local DESKTOP_ICONS -- desktop icons; positions persisted in config
-local DESKTOP_FOLDERS = {} -- { { name, x, y, members = { <icon id> } } }; persisted in config line 6
+-- members: icon ids, or "@"..folderName for a nested folder member
+local DESKTOP_FOLDERS = {} -- { { name, x, y, members = { <icon id> | "@"..folderName } } }; persisted in config line 6
 
 -- Page>/< focus-switch events; raw codes measured with TOOLS/EventProbe.lua
 -- on this radio (Page> = 516, Page< = 515). nil = disabled.
@@ -2373,7 +2374,8 @@ DESKTOP_ICONS = {
 -- DESKTOP FOLDERS
 ---------------------------------------------------------------------
 local function sanitizeFolderName(s)
-  s = string.gsub(tostring(s or ""), "[;|=]", "")
+  -- "@" is reserved for the "@"..folderName member-ref encoding
+  s = string.gsub(tostring(s or ""), "[;|=@]", "")
   s = string.gsub(s, "^%s+", "")
   s = string.gsub(s, "%s+$", "")
   if #s > 16 then s = string.sub(s, 1, 16) end
@@ -2459,7 +2461,17 @@ openNewFolderDialog = function(rename)
             local name = sanitizeFolderName(st.text)
             if name == "" then name = "Folder" end
             if rename then
+              local oldName = rename.name
               rename.name = uniqueFolderName(name, rename)
+              if oldName ~= rename.name then
+                local oldRef = "@" .. oldName
+                local newRef = "@" .. rename.name
+                for _, fd in ipairs(DESKTOP_FOLDERS) do
+                  for i, id in ipairs(fd.members or {}) do
+                    if id == oldRef then fd.members[i] = newRef end
+                  end
+                end
+              end
               for _, wr in ipairs(windows) do
                 if wr.isFolder and wr.state and wr.state.folder == rename then wr.title = rename.name end
               end
@@ -2492,6 +2504,44 @@ local function memberById(id)
   return nil
 end
 
+local function folderByName(name)
+  for _, f in ipairs(DESKTOP_FOLDERS) do
+    if f.name == name then return f end
+  end
+  return nil
+end
+
+-- a member id is an icon id, or "@"..folderName for a nested folder member
+local function resolveMember(id)
+  if string.sub(id, 1, 1) == "@" then
+    return folderByName(string.sub(id, 2))
+  end
+  return memberById(id)
+end
+
+-- the folder that holds f as a member, or nil
+local function parentFolderOf(f)
+  local ref = "@" .. f.name
+  for _, cand in ipairs(DESKTOP_FOLDERS) do
+    for _, id in ipairs(cand.members or {}) do
+      if id == ref then return cand end
+    end
+  end
+  return nil
+end
+
+-- true if inner is nested inside outer at any depth (drop cycle guard)
+local function folderIsInside(outer, inner)
+  for _, id in ipairs(outer.members or {}) do
+    if string.sub(id, 1, 1) == "@" then
+      local f = folderByName(string.sub(id, 2))
+      if f == inner then return true end
+      if f and folderIsInside(f, inner) then return true end
+    end
+  end
+  return false
+end
+
 local function slotOccupied(x, y, exclude)
   for _, ic in ipairs(DESKTOP_ICONS) do
     if ic ~= exclude and ic.onDesktop ~= false and math.abs(ic.x - x) < ICON_CELL_W and math.abs(ic.y - y) < ICON_CELL_H then
@@ -2499,7 +2549,7 @@ local function slotOccupied(x, y, exclude)
     end
   end
   for _, f in ipairs(DESKTOP_FOLDERS) do
-    if math.abs(f.x - x) < ICON_CELL_W and math.abs(f.y - y) < ICON_CELL_H then
+    if f ~= exclude and math.abs(f.x - x) < ICON_CELL_W and math.abs(f.y - y) < ICON_CELL_H then
       return true
     end
   end
@@ -2520,18 +2570,19 @@ local function openFolderWindow(folder)
       local st = win.state
       st.rects = {}
       for i, id in ipairs(st.folder.members or {}) do
-        local ic = memberById(id)
-        if ic then
+        local m = resolveMember(id)
+        if m then
+          local isFld = string.sub(id, 1, 1) == "@"
           local col = (i - 1) % 4
           local row = math.floor((i - 1) / 4)
           local ix = cx + 4 + col * ICON_CELL_W
           local iy = cy + 4 + row * ICON_CELL_H
-          if not (iconDrag and iconDrag.icon == ic) then
+          if not (iconDrag and (iconDrag.icon == m or iconDrag.folder == m)) then
             if st.selected == id then
               drawRectFill(ix, iy, ICON_CELL_W - 2, ICON_CELL_H - 2, C_NAVY)
             end
-            drawIconGraphic(ic.id, ix, iy)
-            local lbl = fitText(ic.label, ICON_CELL_W)
+            drawIconGraphic(isFld and "folder" or m.id, ix, iy)
+            local lbl = fitText(isFld and m.name or m.label, ICON_CELL_W)
             drawText(ix + 29, iy + 35, lbl, C_BLACK, SMLSIZE + CENTER)
             drawText(ix + 28, iy + 34, lbl, st.selected == id and C_WHITE or C_BLACK, SMLSIZE + CENTER)
             st.rects[#st.rects + 1] = { id = id, x = ix, y = iy, w = ICON_CELL_W - 2, h = ICON_CELL_H - 2 }
@@ -2546,8 +2597,12 @@ local function openFolderWindow(folder)
         local rr = st.rects[i]
         if hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
           if st.selected == rr.id then
-            local ic = memberById(rr.id)
-            if ic and ic.action then ic.action() end
+            local m = resolveMember(rr.id)
+            if string.sub(rr.id, 1, 1) == "@" then
+              if m then openFolderWindow(m) end
+            elseif m and m.action then
+              m.action()
+            end
           else
             st.selected = rr.id
           end
@@ -2788,14 +2843,17 @@ local function drawDesktopIcons()
     end
   end
   for _, f in ipairs(DESKTOP_FOLDERS or {}) do
-    if iconDrag and iconDrag.icon and iconDrag.lastX
-       and hitRect(iconDrag.lastX, iconDrag.lastY, f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
-      drawRectFill(f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2, C_NAVY)
+    -- a nested folder lives in its parent window, not on the desktop
+    if not parentFolderOf(f) then
+      if iconDrag and (iconDrag.icon or (iconDrag.folder and not iconDrag.fromFolder)) and iconDrag.lastX
+         and hitRect(iconDrag.lastX, iconDrag.lastY, f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
+        drawRectFill(f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2, C_NAVY)
+      end
+      drawIconGraphic(f.recycle and "recycle" or "folder", f.x, f.y)
+      local lbl = fitText(f.name, ICON_CELL_W)
+      drawText(f.x + 29, f.y + 35, lbl, C_BLACK, SMLSIZE + CENTER)
+      drawText(f.x + 28, f.y + 34, lbl, C_WHITE, SMLSIZE + CENTER)
     end
-    drawIconGraphic(f.recycle and "recycle" or "folder", f.x, f.y)
-    local lbl = fitText(f.name, ICON_CELL_W)
-    drawText(f.x + 29, f.y + 35, lbl, C_BLACK, SMLSIZE + CENTER)
-    drawText(f.x + 28, f.y + 34, lbl, C_WHITE, SMLSIZE + CENTER)
   end
 end
 
@@ -3014,26 +3072,36 @@ local function handleDesktopTouch(event, t)
     dragState = nil
     if iconDrag then
       local ic = iconDrag.icon
-      if ic and iconDrag.fromFolder then
-        -- member drag: extract when released outside its folder window, else snap back
+      local dragFld = nil
+      if iconDrag.folder and not iconDrag.fromFolder then dragFld = iconDrag.folder end
+      if iconDrag.fromFolder then
+        -- member drag (icon or nested folder): extract when released outside
+        -- its folder window, else snap back
+        local mem = ic or iconDrag.folder
+        local parent = iconDrag.parent or iconDrag.folder
         local fw = nil
         for _, wr in ipairs(windows) do
-          if wr.isFolder and wr.state and wr.state.folder == iconDrag.folder then fw = wr; break end
+          if wr.isFolder and wr.state and wr.state.folder == parent then fw = wr; break end
         end
         local inside = false
         if fw and iconDrag.lastX and hitRect(iconDrag.lastX, iconDrag.lastY, fw.x, fw.y, fw.w, fw.h) then
           inside = true
         end
         if iconDrag.lastX and not inside then
-          ic.onDesktop = true
-          for i, id in ipairs(iconDrag.folder.members or {}) do
-            if id == ic.id then table.remove(iconDrag.folder.members, i); break end
+          local ref = ic and ic.id or ("@" .. mem.name)
+          for i, id in ipairs(parent.members or {}) do
+            if id == ref then table.remove(parent.members, i); break end
           end
-          if slotOccupied(ic.x, ic.y, ic) then ic.x, ic.y = findFreeSlot() end
+          if ic then
+            ic.onDesktop = true
+            if slotOccupied(ic.x, ic.y, ic) then ic.x, ic.y = findFreeSlot() end
+          elseif slotOccupied(mem.x, mem.y, mem) then
+            mem.x, mem.y = findFreeSlot()
+          end
         else
-          ic.x, ic.y = iconDrag.origX, iconDrag.origY
+          mem.x, mem.y = iconDrag.origX, iconDrag.origY
         end
-      elseif ic and iconDrag.lastX then
+      elseif (ic or dragFld) and iconDrag.lastX then
         -- an open folder window counts as a drop target, topmost first
         local f = nil
         for i = #windows, 1, -1 do
@@ -3046,25 +3114,37 @@ local function handleDesktopTouch(event, t)
         end
         if not f then
           for _, fd in ipairs(DESKTOP_FOLDERS or {}) do
-            if hitRect(iconDrag.lastX, iconDrag.lastY, fd.x, fd.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
+            if not parentFolderOf(fd) and hitRect(iconDrag.lastX, iconDrag.lastY, fd.x, fd.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
               f = fd
               break
             end
           end
         end
-        if f then
+        -- cycle guard: a folder may not contain itself or one of its own members
+        if f and not (dragFld and (f == dragFld or folderIsInside(dragFld, f))) then
+          local ref = dragFld and ("@" .. dragFld.name) or ic.id
           local already = false
           for _, id in ipairs(f.members) do
-            if id == ic.id then already = true; break end
+            if id == ref then already = true; break end
           end
           if not already then
-            ic.onDesktop = false
-            f.members[#f.members + 1] = ic.id
+            if dragFld then
+              -- detach from its current parent first if it was a member
+              local par = parentFolderOf(dragFld)
+              if par then
+                for i, id in ipairs(par.members or {}) do
+                  if id == ref then table.remove(par.members, i); break end
+                end
+              end
+            else
+              ic.onDesktop = false
+            end
+            f.members[#f.members + 1] = ref
           end
         end
-      elseif iconDrag.folder and not iconDrag.moved then
+      elseif dragFld and not iconDrag.moved then
         -- stationary release: context menu (Open / Delete) instead of bare delete
-        openFolderContextMenu(iconDrag.folder, iconDrag.folder.x, iconDrag.folder.y)
+        openFolderContextMenu(dragFld, dragFld.x, dragFld.y)
       end
       iconDrag = nil
       saveConfig()
@@ -3093,9 +3173,10 @@ local function handleDesktopTouch(event, t)
           -- long-press a member icon inside the folder window to drag it out
           for _, rr in ipairs(win.state.rects or {}) do
             if rr.id and hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
-              local mic = memberById(rr.id)
+              local mic = resolveMember(rr.id)
               if mic then
-                holdState = { x = tx, y = ty, startTick = getTime(), target = "member", icon = mic, folder = win.state.folder, fired = false }
+                holdState = { x = tx, y = ty, startTick = getTime(), target = "member", icon = mic,
+                  isFld = string.sub(rr.id, 1, 1) == "@", folder = win.state.folder, fired = false }
               end
               break
             end
@@ -3116,7 +3197,8 @@ local function handleDesktopTouch(event, t)
       local hitFolder
       if not hitIcon then
         for _, f in ipairs(DESKTOP_FOLDERS or {}) do
-          if hitRect(tx, ty, f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
+          -- nested folders are not on the desktop, so not touch targets there
+          if not parentFolderOf(f) and hitRect(tx, ty, f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
             hitFolder = f
             break
           end
@@ -3334,7 +3416,10 @@ local function pruneMissing()
   for _, f in ipairs(DESKTOP_FOLDERS or {}) do
     local mem = {}
     for _, id in ipairs(f.members or {}) do
-      if validIds[id] then mem[#mem + 1] = id end
+      -- keep icon ids and "@"..folderName refs to folders that still exist
+      if validIds[id] or (string.sub(id, 1, 1) == "@" and folderByName(string.sub(id, 2))) then
+        mem[#mem + 1] = id
+      end
     end
     f.members = mem
   end
@@ -3478,8 +3563,14 @@ local function run(event, touchState)
       local mic = holdState.icon
       local mOffX = math.floor(ICON_CELL_W / 2)
       local mOffY = math.floor(ICON_CELL_H / 2)
-      iconDrag = { icon = mic, fromFolder = true, folder = holdState.folder, offX = mOffX, offY = mOffY,
+      local drag = { fromFolder = true, parent = holdState.folder, offX = mOffX, offY = mOffY,
         startX = holdState.x, startY = holdState.y, moved = false, origX = mic.x, origY = mic.y }
+      if holdState.isFld then
+        drag.folder = mic
+      else
+        drag.icon = mic
+      end
+      iconDrag = drag
       mic.x = clamp(holdState.x - mOffX, 2, W - ICON_CELL_W)
       mic.y = clamp(holdState.y - mOffY, 2, DESK_H - ICON_CELL_H)
     elseif holdState.target == "folder" then
@@ -3548,6 +3639,13 @@ local function run(event, touchState)
     local dlbl = fitText(dic.label, ICON_CELL_W)
     drawText(dic.x + 29, dic.y + 35, dlbl, C_BLACK, SMLSIZE + CENTER)
     drawText(dic.x + 28, dic.y + 34, dlbl, C_WHITE, SMLSIZE + CENTER)
+  elseif iconDrag and iconDrag.fromFolder and iconDrag.folder then
+    -- dragged nested folder: its desktop draw is suppressed, so ghost it here
+    local dfd = iconDrag.folder
+    drawIconGraphic("folder", dfd.x, dfd.y)
+    local dlbl = fitText(dfd.name, ICON_CELL_W)
+    drawText(dfd.x + 29, dfd.y + 35, dlbl, C_BLACK, SMLSIZE + CENTER)
+    drawText(dfd.x + 28, dfd.y + 34, dlbl, C_WHITE, SMLSIZE + CENTER)
   end
 
   -- Draw Taskbar, Start Menu & Context Menu
