@@ -79,6 +79,7 @@ local press = nil     -- { x, y, moved, tapped } for the gesture in progress
 local pendingTap = nil -- { x, y, due } queued release-as-tap
 local PENDING_TAP_TICKS = 10
 local DESKTOP_ICONS -- desktop icons; positions persisted in config
+local DESKTOP_FOLDERS = {} -- { { name, x, y, members = { <icon id> } } }; persisted in config line 6
 
 -- Page>/< focus-switch events; raw codes measured with TOOLS/EventProbe.lua
 -- on this radio (Page> = 516, Page< = 515). nil = disabled.
@@ -342,15 +343,20 @@ local function saveConfig()
   for _, ic in ipairs(DESKTOP_ICONS or {}) do
     pos[#pos + 1] = ic.id .. "=" .. ic.x .. "," .. ic.y
   end
+  local fold = {}
+  for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+    fold[#fold + 1] = f.name .. "|" .. f.x .. "," .. f.y .. "|" .. table.concat(f.members or {}, ",")
+  end
   local cfgStr = string.format(
-    "%s\n%s\n%s\n%d,%d,%d\n%s\n",
+    "%s\n%s\n%s\n%d,%d,%d\n%s\n%s\n",
     wallpaper.mode,
     wallpaper.value,
     uiTheme,
     clockCfg.use24h and 1 or 0,
     clockCfg.showSec and 1 or 0,
     clockCfg.hourOffset or 0,
-    table.concat(pos, ";")
+    table.concat(pos, ";"),
+    table.concat(fold, ";")
   )
   writeAll(CFG_PATH, cfgStr)
 end
@@ -430,6 +436,31 @@ local function loadConfig()
               ic.x = clamp(tonumber(x), 2, W - ICON_CELL_W)
               ic.y = clamp(tonumber(y), 2, DESK_H - ICON_CELL_H)
             end
+          end
+        end
+      end
+    end
+    DESKTOP_FOLDERS = {}
+    if lines[6] and lines[6] ~= "" then
+      for entry in string.gmatch(lines[6], "([^;]+)") do
+        local raw, posStr, memStr = string.match(entry, "^([^|]*)|([^|]*)|(.*)$")
+        if raw then
+          local name = (string.gsub(raw, "[;|=]", ""))
+          name = string.gsub(name, "^%s+", "")
+          name = string.gsub(name, "%s+$", "")
+          if #name > 16 then name = string.sub(name, 1, 16) end
+          if name ~= "" then
+            local fx, fy = string.match(posStr, "^(-?%d+),(-?%d+)$")
+            local f = {
+              name = name,
+              x = fx and clamp(tonumber(fx), 2, W - ICON_CELL_W) or 2,
+              y = fy and clamp(tonumber(fy), 2, DESK_H - ICON_CELL_H) or 2,
+              members = {},
+            }
+            for id in string.gmatch(memStr, "([^,]+)") do
+              f.members[#f.members + 1] = id
+            end
+            DESKTOP_FOLDERS[#DESKTOP_FOLDERS + 1] = f
           end
         end
       end
@@ -2342,6 +2373,12 @@ local function drawIconGraphic(id, x, y)
         drawRectFill(ix + 6 + kc * 6, iy + 14 + kr * 4, 4, 3, C_DARK)
       end
     end
+  elseif id == "folder" then
+    -- Classic Win95 folder: back tab over body
+    drawRectFill(ix + 2, iy + 4, 12, 6, C_YELLOW)
+    drawRectOutline(ix + 2, iy + 4, 12, 6, C_BLACK)
+    drawRectFill(ix + 2, iy + 9, 24, 15, C_YELLOW)
+    drawRectOutline(ix + 2, iy + 9, 24, 15, C_BLACK)
   end
 end
 
@@ -2422,10 +2459,18 @@ end
 
 local function drawDesktopIcons()
   for _, ic in ipairs(DESKTOP_ICONS) do
-    drawIconGraphic(ic.id, ic.x, ic.y)
-    -- Label with dark shadow for readability on any wallpaper
-    drawText(ic.x + 29, ic.y + 35, ic.label, C_BLACK, SMLSIZE + CENTER)
-    drawText(ic.x + 28, ic.y + 34, ic.label, C_WHITE, SMLSIZE + CENTER)
+    if ic.onDesktop ~= false then
+      drawIconGraphic(ic.id, ic.x, ic.y)
+      -- Label with dark shadow for readability on any wallpaper
+      drawText(ic.x + 29, ic.y + 35, ic.label, C_BLACK, SMLSIZE + CENTER)
+      drawText(ic.x + 28, ic.y + 34, ic.label, C_WHITE, SMLSIZE + CENTER)
+    end
+  end
+  for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+    drawIconGraphic("folder", f.x, f.y)
+    local lbl = fitText(f.name, ICON_CELL_W)
+    drawText(f.x + 29, f.y + 35, lbl, C_BLACK, SMLSIZE + CENTER)
+    drawText(f.x + 28, f.y + 34, lbl, C_WHITE, SMLSIZE + CENTER)
   end
 end
 
@@ -2668,7 +2713,7 @@ local function handleDesktopTouch(event, t)
     if not startOpen and not contextMenu then
       local hitIcon
       for _, ic in ipairs(DESKTOP_ICONS or {}) do
-        if hitRect(tx, ty, ic.x, ic.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
+        if ic.onDesktop ~= false and hitRect(tx, ty, ic.x, ic.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
           hitIcon = ic
           break
         end
@@ -2833,7 +2878,7 @@ local function handleDesktopTouch(event, t)
 
   -- 4. Desktop Icons
   for _, ic in ipairs(DESKTOP_ICONS) do
-    if hitRect(tx, ty, ic.x, ic.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
+    if ic.onDesktop ~= false and hitRect(tx, ty, ic.x, ic.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
       ic.action()
       return
     end
@@ -2869,6 +2914,16 @@ local function pruneMissing()
     if keep(ic.id) then icons[#icons + 1] = ic end
   end
   DESKTOP_ICONS = icons
+
+  local validIds = {}
+  for _, ic in ipairs(DESKTOP_ICONS) do validIds[ic.id] = true end
+  for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+    local mem = {}
+    for _, id in ipairs(f.members or {}) do
+      if validIds[id] then mem[#mem + 1] = id end
+    end
+    f.members = mem
+  end
 
   local si = {}
   for _, it in ipairs(START_ITEMS) do
