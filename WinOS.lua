@@ -465,6 +465,15 @@ local function loadConfig()
         end
       end
     end
+    -- member icons live in their folder, not on the desktop: without this a
+    -- restart would resurrect every moved icon while it is still a member
+    for _, f in ipairs(DESKTOP_FOLDERS) do
+      for _, id in ipairs(f.members) do
+        for _, ic in ipairs(DESKTOP_ICONS or {}) do
+          if ic.id == id then ic.onDesktop = false end
+        end
+      end
+    end
   end
 end
 
@@ -2337,10 +2346,21 @@ end
 local function uniqueFolderName(base)
   local taken = {}
   for _, f in ipairs(DESKTOP_FOLDERS) do taken[string.lower(f.name)] = true end
+  if #base > 16 then base = string.sub(base, 1, 16) end
   if not taken[string.lower(base)] then return base end
+  -- the suffix must fit inside the 16-char cap loadConfig enforces, or a
+  -- restart truncates two distinct names to the same 16 chars and the
+  -- folder:/folderdel: window ids collide
   local n = 2
-  while taken[string.lower(base .. " (" .. n .. ")")] do n = n + 1 end
-  return base .. " (" .. n .. ")"
+  while true do
+    local suffix = " (" .. n .. ")"
+    local keep = math.min(#base, 16 - #suffix)
+    if keep >= 1 then
+      local cand = string.sub(base, 1, keep) .. suffix
+      if not taken[string.lower(cand)] then return cand end
+    end
+    n = n + 1
+  end
 end
 
 local function findFreeSlot()
@@ -2421,9 +2441,9 @@ local function memberById(id)
   return nil
 end
 
-local function slotOccupied(x, y)
+local function slotOccupied(x, y, exclude)
   for _, ic in ipairs(DESKTOP_ICONS) do
-    if ic.onDesktop ~= false and math.abs(ic.x - x) < ICON_CELL_W and math.abs(ic.y - y) < ICON_CELL_H then
+    if ic ~= exclude and ic.onDesktop ~= false and math.abs(ic.x - x) < ICON_CELL_W and math.abs(ic.y - y) < ICON_CELL_H then
       return true
     end
   end
@@ -2478,7 +2498,7 @@ local function openFolderWindow(folder)
         local sel = st.selected and memberById(st.selected)
         if sel then
           sel.onDesktop = true
-          if slotOccupied(sel.x, sel.y) then
+          if slotOccupied(sel.x, sel.y, sel) then
             sel.x, sel.y = findFreeSlot()
           end
           for i, id in ipairs(st.folder.members) do
@@ -3232,8 +3252,9 @@ end
 -- LIFECYCLE
 ---------------------------------------------------------------------
 local function init()
-  pruneMissing()
+  -- loadConfig first: pruneMissing's folder-member filter must see folders
   loadConfig()
+  pruneMissing()
 end
 
 local function run(event, touchState)
