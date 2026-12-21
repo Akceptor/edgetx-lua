@@ -2412,7 +2412,104 @@ openNewFolderDialog = function()
   return win
 end
 
-local function drawIconGraphic(id, x, y)
+local drawIconGraphic -- forward decl: openFolderWindow below draws member glyphs
+
+local function memberById(id)
+  for _, ic in ipairs(DESKTOP_ICONS) do
+    if ic.id == id then return ic end
+  end
+  return nil
+end
+
+local function slotOccupied(x, y)
+  for _, ic in ipairs(DESKTOP_ICONS) do
+    if ic.onDesktop ~= false and math.abs(ic.x - x) < ICON_CELL_W and math.abs(ic.y - y) < ICON_CELL_H then
+      return true
+    end
+  end
+  for _, f in ipairs(DESKTOP_FOLDERS) do
+    if math.abs(f.x - x) < ICON_CELL_W and math.abs(f.y - y) < ICON_CELL_H then
+      return true
+    end
+  end
+  return false
+end
+
+local function openFolderWindow(folder)
+  local w = math.min(W - 8, 4 * ICON_CELL_W + 24)
+  local rows = math.max(2, math.ceil(#(folder.members or {}) / 4))
+  local h = math.min(DESK_H - 8, TITLE_H + 7 + rows * ICON_CELL_H + BTN_H + 8)
+  local win = openWindow({
+    id = "folder:" .. folder.name,
+    title = folder.name,
+    w = w,
+    h = h,
+    state = { folder = folder, selected = nil, rects = {} },
+    draw = function(win, cx, cy, cw, ch)
+      local st = win.state
+      st.rects = {}
+      for i, id in ipairs(st.folder.members or {}) do
+        local ic = memberById(id)
+        if ic then
+          local col = (i - 1) % 4
+          local row = math.floor((i - 1) / 4)
+          local ix = cx + 4 + col * ICON_CELL_W
+          local iy = cy + 4 + row * ICON_CELL_H
+          if st.selected == id then
+            drawRectFill(ix, iy, ICON_CELL_W - 2, ICON_CELL_H - 2, C_NAVY)
+          end
+          drawIconGraphic(ic.id, ix, iy)
+          local lbl = fitText(ic.label, ICON_CELL_W)
+          drawText(ix + 29, iy + 35, lbl, C_BLACK, SMLSIZE + CENTER)
+          drawText(ix + 28, iy + 34, lbl, st.selected == id and C_WHITE or C_BLACK, SMLSIZE + CENTER)
+          st.rects[#st.rects + 1] = { id = id, x = ix, y = iy, w = ICON_CELL_W - 2, h = ICON_CELL_H - 2 }
+        end
+      end
+      local bw = okBtnW(cw)
+      local bx = cx + math.floor((cw - bw) / 2)
+      local by = cy + ch - BTN_H - 2
+      drawButton(bx, by, bw, BTN_H, "To Desktop", false, C_BLACK)
+      st.rects.toDesktop = { x = bx, y = by, w = bw, h = BTN_H }
+    end,
+    onTouch = function(win, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      local st = win.state
+      if st.rects.toDesktop and hitRect(tx, ty, st.rects.toDesktop.x, st.rects.toDesktop.y, st.rects.toDesktop.w, st.rects.toDesktop.h) then
+        local sel = st.selected and memberById(st.selected)
+        if sel then
+          sel.onDesktop = true
+          if slotOccupied(sel.x, sel.y) then
+            sel.x, sel.y = findFreeSlot()
+          end
+          for i, id in ipairs(st.folder.members) do
+            if id == st.selected then
+              table.remove(st.folder.members, i)
+              break
+            end
+          end
+          st.selected = nil
+          saveConfig()
+        end
+        return
+      end
+      for i = 1, #st.rects do
+        local rr = st.rects[i]
+        if hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
+          if st.selected == rr.id then
+            local ic = memberById(rr.id)
+            if ic and ic.action then ic.action() end
+          else
+            st.selected = rr.id
+          end
+          return
+        end
+      end
+    end,
+  })
+  return win
+end
+
+drawIconGraphic = function(id, x, y)
   local ix = x + 14
   local iy = y + 2
   if id == "myradio" then
@@ -2967,7 +3064,15 @@ local function handleDesktopTouch(event, t)
     end
   end
 
-  -- 4. Desktop Icons
+  -- 4. Desktop Folders
+  for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+    if hitRect(tx, ty, f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
+      openFolderWindow(f)
+      return
+    end
+  end
+
+  -- 5. Desktop Icons
   for _, ic in ipairs(DESKTOP_ICONS) do
     if ic.onDesktop ~= false and hitRect(tx, ty, ic.x, ic.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
       ic.action()
