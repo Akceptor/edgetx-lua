@@ -2509,6 +2509,49 @@ local function openFolderWindow(folder)
   return win
 end
 
+local function openFolderDeleteConfirm(folder)
+  local w = math.min(math.floor(W * 0.5), W - 16)
+  local h = math.min(math.floor(DESK_H * 0.35), DESK_H - 16)
+  local win = openWindow({
+    id = "folderdel:" .. folder.name,
+    title = "Delete Folder",
+    w = w,
+    h = h,
+    x = math.floor((W - w) / 2),
+    y = math.floor((DESK_H - h) / 2),
+    state = { folder = folder, rects = {} },
+    draw = function(win, cx, cy, cw, ch)
+      local st = win.state
+      st.rects = {}
+      drawRectFill(cx, cy, cw, ch, C_FACE)
+      drawText(cx + 8, cy + 8, "Delete folder '" .. st.folder.name .. "'?", C_BLACK, SMLSIZE)
+      local bw = math.floor((cw - 24) / 2)
+      local by = cy + ch - BTN_H - 6
+      drawButton(cx + 8, by, bw, BTN_H, "Yes", false, C_BLACK)
+      drawButton(cx + 16 + bw, by, bw, BTN_H, "No", false, C_BLACK)
+      st.rects.yes = { x = cx + 8, y = by, w = bw, h = BTN_H }
+      st.rects.no = { x = cx + 16 + bw, y = by, w = bw, h = BTN_H }
+    end,
+    onTouch = function(win, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      local st = win.state
+      if st.rects.yes and hitRect(tx, ty, st.rects.yes.x, st.rects.yes.y, st.rects.yes.w, st.rects.yes.h) then
+        for i, f in ipairs(DESKTOP_FOLDERS) do
+          if f == st.folder then
+            table.remove(DESKTOP_FOLDERS, i)
+            break
+          end
+        end
+        saveConfig()
+        closeWindow(win)
+      elseif st.rects.no and hitRect(tx, ty, st.rects.no.x, st.rects.no.y, st.rects.no.w, st.rects.no.h) then
+        closeWindow(win)
+      end
+    end,
+  })
+  return win
+end
+
 drawIconGraphic = function(id, x, y)
   local ix = x + 14
   local iy = y + 2
@@ -2655,6 +2698,10 @@ local function drawDesktopIcons()
     end
   end
   for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+    if iconDrag and iconDrag.icon and iconDrag.lastX
+       and hitRect(iconDrag.lastX, iconDrag.lastY, f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
+      drawRectFill(f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2, C_NAVY)
+    end
     drawIconGraphic("folder", f.x, f.y)
     local lbl = fitText(f.name, ICON_CELL_W)
     drawText(f.x + 29, f.y + 35, lbl, C_BLACK, SMLSIZE + CENTER)
@@ -2843,8 +2890,15 @@ local function handleDesktopTouch(event, t)
       pendingTap = nil
     end
     if iconDrag then
-      iconDrag.icon.x = clamp(tx - iconDrag.offX, 2, W - ICON_CELL_W)
-      iconDrag.icon.y = clamp(ty - iconDrag.offY, 2, DESK_H - ICON_CELL_H)
+      local obj = iconDrag.icon or iconDrag.folder
+      if obj then
+        obj.x = clamp(tx - iconDrag.offX, 2, W - ICON_CELL_W)
+        obj.y = clamp(ty - iconDrag.offY, 2, DESK_H - ICON_CELL_H)
+      end
+      iconDrag.lastX, iconDrag.lastY = tx, ty
+      if iconDrag.startX and (math.abs(tx - iconDrag.startX) > 12 or math.abs(ty - iconDrag.startY) > 12) then
+        iconDrag.moved = true
+      end
       return
     end
     if holdState and (math.abs(tx - holdState.x) > 12 or math.abs(ty - holdState.y) > 12) then
@@ -2870,6 +2924,29 @@ local function handleDesktopTouch(event, t)
     -- A release that never produced a TAP and never moved is a tap we lost
     dragState = nil
     if iconDrag then
+      local ic = iconDrag.icon
+      if ic and iconDrag.lastX then
+        for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+          if hitRect(iconDrag.lastX, iconDrag.lastY, f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
+            local already = false
+            for _, id in ipairs(f.members) do
+              if id == ic.id then already = true; break end
+            end
+            if not already then
+              ic.onDesktop = false
+              f.members[#f.members + 1] = ic.id
+            end
+            break
+          end
+        end
+      elseif iconDrag.folder and not iconDrag.moved then
+        -- stationary release: delete confirm when empty, toast otherwise
+        if #(iconDrag.folder.members or {}) == 0 then
+          openFolderDeleteConfirm(iconDrag.folder)
+        else
+          setStatus("Folder not empty")
+        end
+      end
       iconDrag = nil
       saveConfig()
     end
@@ -2906,8 +2983,19 @@ local function handleDesktopTouch(event, t)
           break
         end
       end
+      local hitFolder
+      if not hitIcon then
+        for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+          if hitRect(tx, ty, f.x, f.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
+            hitFolder = f
+            break
+          end
+        end
+      end
       if hitIcon then
         holdState = { x = tx, y = ty, startTick = getTime(), target = "icon", icon = hitIcon, fired = false }
+      elseif hitFolder then
+        holdState = { x = tx, y = ty, startTick = getTime(), target = "folder", folder = hitFolder, fired = false }
       elseif hitRect(tx, ty, clockRect.x, clockRect.y, clockRect.w, clockRect.h) then
         holdState = { x = tx, y = ty, startTick = getTime(), target = "clock", fired = false }
       elseif ty < DESK_H then
@@ -3242,7 +3330,11 @@ local function run(event, touchState)
   if holdState and not holdState.fired and (getTime() - holdState.startTick) >= 50 then
     holdState.fired = true
     if holdState.target == "icon" then
-      iconDrag = { icon = holdState.icon, offX = holdState.x - holdState.icon.x, offY = holdState.y - holdState.icon.y }
+      iconDrag = { icon = holdState.icon, offX = holdState.x - holdState.icon.x, offY = holdState.y - holdState.icon.y,
+        startX = holdState.x, startY = holdState.y, moved = false }
+    elseif holdState.target == "folder" then
+      iconDrag = { folder = holdState.folder, offX = holdState.x - holdState.folder.x, offY = holdState.y - holdState.folder.y,
+        startX = holdState.x, startY = holdState.y, moved = false }
     else
       openContextMenu(holdState.target, holdState.x, holdState.y)
     end
