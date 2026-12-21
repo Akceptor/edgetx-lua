@@ -652,6 +652,7 @@ local openKeysApp
 local openNotepad
 local openSoundsApp
 local showMessageBox
+local openNewFolderDialog
 
 ---------------------------------------------------------------------
 -- CHILD TOOL RUNNER
@@ -2164,6 +2165,7 @@ local function openContextMenu(target, px, py)
     }
   else
     items = {
+      { label = "New Folder",        action = function() openNewFolderDialog() end },
       { label = "Change Wallpaper",  action = function() openWallpaperApp() end },
       { label = "Theme Color",       action = function() openThemeColorApp() end },
       { label = "Refresh",           action = function() setStatus("Refreshed") end },
@@ -2320,6 +2322,95 @@ DESKTOP_ICONS = {
   { id = "sounds",   label = "M.Player", x = iconX(2), y = iconY(1), action = function() openSoundsApp() end },
   { id = "calc",     label = "Calc",     x = iconX(2), y = iconY(2), action = function() openCalcApp() end },
 }
+
+---------------------------------------------------------------------
+-- DESKTOP FOLDERS
+---------------------------------------------------------------------
+local function sanitizeFolderName(s)
+  s = string.gsub(tostring(s or ""), "[;|=]", "")
+  s = string.gsub(s, "^%s+", "")
+  s = string.gsub(s, "%s+$", "")
+  if #s > 16 then s = string.sub(s, 1, 16) end
+  return s
+end
+
+local function uniqueFolderName(base)
+  local taken = {}
+  for _, f in ipairs(DESKTOP_FOLDERS) do taken[string.lower(f.name)] = true end
+  if not taken[string.lower(base)] then return base end
+  local n = 2
+  while taken[string.lower(base .. " (" .. n .. ")")] do n = n + 1 end
+  return base .. " (" .. n .. ")"
+end
+
+local function findFreeSlot()
+  local function occupied(x, y)
+    for _, ic in ipairs(DESKTOP_ICONS) do
+      if ic.onDesktop ~= false and math.abs(ic.x - x) < ICON_CELL_W and math.abs(ic.y - y) < ICON_CELL_H then
+        return true
+      end
+    end
+    for _, f in ipairs(DESKTOP_FOLDERS) do
+      if math.abs(f.x - x) < ICON_CELL_W and math.abs(f.y - y) < ICON_CELL_H then
+        return true
+      end
+    end
+    return false
+  end
+  local maxCol = math.floor((W - ICON_X0 - ICON_CELL_W) / ICON_COL_GAP)
+  local maxRow = math.floor((DESK_H - ICON_Y0 - ICON_CELL_H) / ICON_ROW_GAP)
+  for c = 0, maxCol do
+    for r = 0, maxRow do
+      local x, y = iconX(c), iconY(r)
+      if not occupied(x, y) then return x, y end
+    end
+  end
+  local n = #DESKTOP_FOLDERS * 6
+  return 2 + n % 40, 2 + n % 40
+end
+
+openNewFolderDialog = function()
+  local w = math.min(math.floor(W * 0.66), W - 16)
+  local h = math.min(math.floor(DESK_H * 0.9), DESK_H - 16)
+  local win = openWindow({
+    id = "newfolder",
+    title = "New Folder",
+    w = w,
+    h = h,
+    x = math.floor((W - w) / 2),
+    y = math.floor((DESK_H - h) / 2),
+    -- mimics notepad keyboard state so npInsert/npBackspace work untouched;
+    -- cur = 7 is past the last char of "Folder" (the plan's 6 landed one short)
+    state = { text = "Folder", cur = 7, caps = false, rects = { keys = {} } },
+    draw = function(win, cx, cy, cw, ch)
+      local st = win.state
+      st.rects = { keys = {} }
+      drawText(cx + 4, cy + 2, "Folder name:", C_BLACK, SMLSIZE)
+      local fieldH = 16
+      drawBevelBox(cx + 4, cy + 14, cw - 8, fieldH, false, C_WHITE)
+      drawText(cx + 8, cy + 17, st.text .. "|", C_BLACK, SMLSIZE)
+      local kbY = cy + 14 + fieldH + 4
+      local specs = npSpecs(st, {
+        { label = "OK", fn = function()
+            local name = sanitizeFolderName(st.text)
+            if name == "" then name = "Folder" end
+            name = uniqueFolderName(name)
+            local fx, fy = findFreeSlot()
+            DESKTOP_FOLDERS[#DESKTOP_FOLDERS + 1] = { name = name, x = fx, y = fy, members = {} }
+            saveConfig()
+            closeWindow(win)
+          end },
+        { label = "Cancel", fn = function() closeWindow(win) end },
+      })
+      npDrawKeys(cx, kbY, cw, ch - (kbY - cy) - 2, st, specs)
+    end,
+    onTouch = function(win, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      npTapKeys(win.state, tx, ty)
+    end,
+  })
+  return win
+end
 
 local function drawIconGraphic(id, x, y)
   local ix = x + 14
