@@ -2935,8 +2935,10 @@ end
 openIconPickerDialog = function(link)
   local ICON_CHOICES = { "link", "notepad", "calc", "sounds", "calendar", "tools", "myradio", "doom", "doom3d", "folder", "star", "warning", "info", "clock", "disk", "music", "gamepad", "globe", "wrench", "heart" }
   local scrollW = 18
+  local cols = 4
   local visRows = 4
-  local w = math.min(W - 8, 4 * ICON_CELL_W + scrollW + 24)
+  local perPage = cols * visRows
+  local w = math.min(W - 8, cols * ICON_CELL_W + scrollW + 24)
   local h = math.min(DESK_H - 8, TITLE_H + 7 + visRows * ICON_CELL_H + 8)
   local win = openWindow({
     id = "pickicon",
@@ -2948,13 +2950,12 @@ openIconPickerDialog = function(link)
     draw = function(win, cx, cy, cw, ch)
       local st = win.state
       st.rects = {}
-      local maxScroll = math.max(0, #ICON_CHOICES - visRows)
+      local maxScroll = math.max(0, #ICON_CHOICES - perPage)
       st.scroll = clamp(st.scroll, 0, maxScroll)
-      local listW = cw - scrollW - 4
-      for i = st.scroll + 1, math.min(#ICON_CHOICES, st.scroll + visRows) do
+      for i = st.scroll + 1, math.min(#ICON_CHOICES, st.scroll + perPage) do
         local vi = i - st.scroll
-        local col = (vi - 1) % 4
-        local row = math.floor((vi - 1) / 4)
+        local col = (vi - 1) % cols
+        local row = math.floor((vi - 1) / cols)
         local ix = cx + 4 + col * ICON_CELL_W
         local iy = cy + 4 + row * ICON_CELL_H
         if st.selected == i then
@@ -2983,9 +2984,9 @@ openIconPickerDialog = function(link)
       for _, rr in ipairs(st.rects) do
         if hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
           if rr.scrollUp then
-            st.scroll = math.max(0, st.scroll - visRows)
+            st.scroll = math.max(0, st.scroll - perPage)
           elseif rr.scrollDn then
-            st.scroll = st.scroll + visRows
+            st.scroll = st.scroll + perPage
           elseif rr.icon then
             st.selected = rr.idx
           end
@@ -2997,7 +2998,7 @@ openIconPickerDialog = function(link)
       local st = win.state
       if EVT_VIRTUAL_NEXT and event == EVT_VIRTUAL_NEXT then
         st.selected = st.selected and math.min(#ICON_CHOICES, st.selected + 1) or 1
-        if st.selected > st.scroll + visRows then st.scroll = st.selected - visRows end
+        if st.selected > st.scroll + perPage then st.scroll = st.selected - perPage end
       elseif EVT_VIRTUAL_PREV and event == EVT_VIRTUAL_PREV then
         st.selected = st.selected and math.max(1, st.selected - 1) or 1
         if st.selected - 1 < st.scroll then st.scroll = math.max(0, st.selected - 1) end
@@ -3008,6 +3009,7 @@ openIconPickerDialog = function(link)
       end
     end,
   })
+  win.isFolder = true
 end
 
 -- item = DESKTOP_ICONS entry or DESKTOP_FOLDERS entry; loc = "desktop",
