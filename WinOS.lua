@@ -94,6 +94,7 @@ local TELEM_MIN_EVT = 524 -- Telem key: minimize focused window
 local activeChild = nil -- { name, mod } when running external tool
 local statusMessage = nil
 local statusUntil = 0
+local deletedBuiltinIds = {} -- persisted in config line 8; survives restart
 local EVT_NAMES = {
   "EVT_VIRTUAL_NEXT", "EVT_VIRTUAL_PREV", "EVT_VIRTUAL_UP", "EVT_VIRTUAL_DOWN",
   "EVT_VIRTUAL_LEFT", "EVT_VIRTUAL_RIGHT", "EVT_VIRTUAL_INC", "EVT_VIRTUAL_DEC",
@@ -354,7 +355,7 @@ local function saveConfig()
       .. (f.recycle and "|r" or "")
   end
   local cfgStr = string.format(
-    "%s\n%s\n%s\n%d,%d,%d\n%s\n%s\n%s\n",
+    "%s\n%s\n%s\n%d,%d,%d\n%s\n%s\n%s\n%s\n",
     wallpaper.mode,
     wallpaper.value,
     uiTheme,
@@ -363,7 +364,8 @@ local function saveConfig()
     clockCfg.hourOffset or 0,
     table.concat(pos, ";"),
     table.concat(fold, ";"),
-    links.serialize()
+    links.serialize(),
+    table.concat(deletedBuiltinIds, ",")
   )
   writeAll(CFG_PATH, cfgStr)
 end
@@ -436,6 +438,20 @@ local function loadConfig()
     end
     -- restore links before the line-5 loop so saved positions apply to them
     if lines[7] then links.restore(lines[7]) end
+    -- restore deleted builtins (line 8) and filter them from the hardcoded list
+    deletedBuiltinIds = {}
+    if lines[8] and lines[8] ~= "" then
+      for id in string.gmatch(lines[8], "([^,]+)") do
+        deletedBuiltinIds[#deletedBuiltinIds + 1] = id
+      end
+      local del = {}
+      for _, did in ipairs(deletedBuiltinIds) do del[did] = true end
+      local filtered = {}
+      for _, ic in ipairs(DESKTOP_ICONS or {}) do
+        if not del[ic.id] then filtered[#filtered + 1] = ic end
+      end
+      DESKTOP_ICONS = filtered
+    end
     if lines[5] and lines[5] ~= "" then
       for e in string.gmatch(lines[5], "([^;]+)") do
         local id, x, y = string.match(e, "^([%w_]+)=(-?%d+),(-?%d+)$")
@@ -2546,11 +2562,23 @@ end
 
 -- Desktop shortcut ("link") helpers, fields on the one `links` table:
 -- make(), serialize(), restore()
+local BUILTIN_ACTIONS = {
+  notepad = function() openNotepad() end,
+  calc = function() openCalcApp() end,
+  sounds = function() openSoundsApp() end,
+  calendar = function() openCalendarApp() end,
+  myradio = function() openMyRadio("/") end,
+  tools = function() openToolsRunner() end,
+  doom = function() openDoomApp() end,
+  doom3d = function() openDoom3DApp() end,
+}
+
 links.make = function(id, label, x, y, target)
+  local act = BUILTIN_ACTIONS[target]
   return {
     id = id, label = label, x = x, y = y,
     isLink = true, target = target,
-    action = function() launchToolScript(target, label) end,
+    action = act or function() launchToolScript(target, label) end,
   }
 end
 
@@ -2568,7 +2596,8 @@ links.restore = function(line)
   if not line or line == "" then return end
   for entry in string.gmatch(line, "([^;]+)") do
     local id, label, target = string.match(entry, "^([%w_]+)|([^|]*)|(.*)$")
-    if id and not memberById(id) and target ~= "" and string.sub(target, 1, 1) == "/"
+    if id and not memberById(id) and target ~= ""
+       and (string.sub(target, 1, 1) == "/" or BUILTIN_ACTIONS[target])
        and not string.find(target, "[|=@%c]") then
       label = string.gsub(label or "", "[;|=@%c]", "")
       label = string.gsub(label, "^%s+", "")
@@ -2709,19 +2738,27 @@ function recycleBin.recover(item)
   if slotOccupied(item.x, item.y, item) then item.x, item.y = findFreeSlot() end
   return true
 end
--- permanently delete an item inside the Recycle bin. Only an empty folder
--- is allowed: it has no members to orphan.
+-- permanently delete an item inside the Recycle bin.
 function recycleBin.purge(item)
   local rec = recycleBin.find()
   if not rec then return false end
-  if not item.id and #(item.members or {}) > 0 then return false end
   local ref = item.id and item.id or ("@" .. item.name)
   for i, id in ipairs(rec.members or {}) do
     if id == ref then table.remove(rec.members, i); break end
   end
-  if item.id and item.isLink then
+  if item.id then
     for i, ic in ipairs(DESKTOP_ICONS) do
       if ic == item then table.remove(DESKTOP_ICONS, i); break end
+    end
+    -- persist built-in deletions so they survive restart
+    if not item.isLink then
+      local found = false
+      for _, did in ipairs(deletedBuiltinIds) do
+        if did == item.id then found = true; break end
+      end
+      if not found then
+        deletedBuiltinIds[#deletedBuiltinIds + 1] = item.id
+      end
     end
   end
   if not item.id then
@@ -2832,23 +2869,12 @@ local function openItemContextMenu(item, loc, px, py)
           saveConfig()
           setStatus("Recovered " .. (item.label or item.name))
         end },
+      { label = "Delete", action = function()
+          recycleBin.purge(item)
+          saveConfig()
+          setStatus("Deleted " .. (item.label or item.name))
+        end },
     }
-    -- a link can be purged for good: it is a removable icon, not a built-in
-    if item.isLink then
-      items[#items + 1] = { label = "Delete", action = function()
-          recycleBin.purge(item)
-          saveConfig()
-          setStatus("Deleted " .. (item.label or item.name))
-        end }
-    end
-    -- an empty folder in the Recycle bin can be purged for good
-    if not item.id and #(item.members or {}) == 0 then
-      items[#items + 1] = { label = "Delete", action = function()
-          recycleBin.purge(item)
-          saveConfig()
-          setStatus("Deleted " .. (item.label or item.name))
-        end }
-    end
   else
     items = {
       { label = "Delete", action = function()
@@ -2875,6 +2901,24 @@ local function openFolderSpaceContextMenu(folder, px, py)
     { label = "New Folder", action = function() openNewFolderDialog(nil, folder) end },
   }
   local mw = 132
+  local itemH = 22
+  local mh = #items * itemH + 6
+  local mx = clamp(px, 2, W - mw - 2)
+  local my = clamp(py, 2, DESK_H - mh - 2)
+  contextMenu = { x = mx, y = my, w = mw, h = mh, itemH = itemH, items = items }
+end
+
+-- long-press menu for a start menu item: "Create shortcut"
+local function openStartItemContextMenu(startItem, px, py)
+  startOpen = false
+  gamesOpen = false
+  systemOpen = false
+  local items = {
+    { label = "Create shortcut", action = function()
+        links.create({ name = startItem.label, path = startItem.icon })
+      end },
+  }
+  local mw = 148
   local itemH = 22
   local mh = #items * itemH + 6
   local mx = clamp(px, 2, W - mw - 2)
@@ -3411,7 +3455,36 @@ local function handleDesktopTouch(event, t)
       end
     end
     -- Start long-press timer for icon (move), clock or desktop
-    if not startOpen and not contextMenu then
+    if startOpen and not contextMenu then
+      -- long-press on a start menu item → "Create shortcut" context menu
+      local hitStartItem
+      for _, item in ipairs(startMenuRects.items or {}) do
+        if hitRect(tx, ty, item.x, item.y, item.w, item.h) then
+          hitStartItem = item
+          break
+        end
+      end
+      if not hitStartItem and gamesOpen then
+        for _, gi in ipairs(gamesMenuRects.items or {}) do
+          if hitRect(tx, ty, gi.x, gi.y, gi.w, gi.h) then
+            hitStartItem = gi
+            break
+          end
+        end
+      end
+      if not hitStartItem and systemOpen then
+        for _, si in ipairs(systemMenuRects.items or {}) do
+          if hitRect(tx, ty, si.x, si.y, si.w, si.h) then
+            hitStartItem = si
+            break
+          end
+        end
+      end
+      if hitStartItem and not hitStartItem.submenu then
+        holdState = { x = tx, y = ty, startTick = getTime(), target = "startitem",
+          startItem = hitStartItem, fired = false }
+      end
+    elseif not startOpen and not contextMenu then
       local hitIcon
       for _, ic in ipairs(DESKTOP_ICONS or {}) do
         if ic.onDesktop ~= false and hitRect(tx, ty, ic.x, ic.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
@@ -3804,6 +3877,7 @@ local function run(event, touchState)
     local folder = holdState.folder
     local moved = holdState.moved
     local isFld = holdState.isFld
+    local startItem = holdState.startItem
     local hx = holdState.x
     local hy = holdState.y
     holdState = nil
@@ -3848,6 +3922,8 @@ local function run(event, touchState)
       openContextMenu("desktop", hx, hy)
     elseif target == "folderspace" then
       openFolderSpaceContextMenu(folder, hx, hy)
+    elseif target == "startitem" then
+      openStartItemContextMenu(startItem, hx, hy)
     end
   end
 
