@@ -2574,11 +2574,13 @@ local BUILTIN_ACTIONS = {
 }
 
 links.make = function(id, label, x, y, target)
-  local act = BUILTIN_ACTIONS[target]
   return {
     id = id, label = label, x = x, y = y,
     isLink = true, target = target,
-    action = act or function() launchToolScript(target, label) end,
+    action = function()
+      local act = BUILTIN_ACTIONS[target]
+      if act then act() else launchToolScript(target, label) end
+    end,
   }
 end
 
@@ -2615,6 +2617,8 @@ links.labelFor = function(name)
   base = string.gsub(base, "[;|=@%c]", "")
   base = string.gsub(base, "^%s+", "")
   base = string.gsub(base, "%s+$", "")
+  base = string.gsub(base, "%s*>%s*$", "")
+  if base == "" then base = "Shortcut" end
   if #base > 14 then base = string.sub(base, 1, 14) end
   local function taken(label)
     for _, ic in ipairs(DESKTOP_ICONS or {}) do
@@ -3185,7 +3189,7 @@ local function drawStartMenu()
     local col = isHi and C_WHITE or C_BLACK
     drawMenuIcon(item.icon, mx + 22, iy + 4)
     drawText(mx + 40, iy + 4, item.label, col, SMLSIZE)
-    startMenuRects.items[i] = { x = ix, y = iy, w = iw, h = itemH, action = item.action, submenu = item.submenu }
+    startMenuRects.items[i] = { x = ix, y = iy, w = iw, h = itemH, action = item.action, submenu = item.submenu, icon = item.icon, label = item.label }
   end
 
   if gamesOpen then
@@ -3199,7 +3203,7 @@ local function drawStartMenu()
       local iy = gy + 4 + (i - 1) * itemH
       drawMenuIcon(gi.icon, gx + 4, iy + 4)
       drawText(gx + 22, iy + 4, gi.label, C_BLACK, SMLSIZE)
-      gamesMenuRects.items[i] = { x = gx + 3, y = iy, w = gW - 6, h = itemH, action = gi.action }
+      gamesMenuRects.items[i] = { x = gx + 3, y = iy, w = gW - 6, h = itemH, action = gi.action, icon = gi.icon, label = gi.label }
     end
   else
     gamesMenuRects = {}
@@ -3216,7 +3220,7 @@ local function drawStartMenu()
       local iy = sy + 4 + (i - 1) * itemH
       drawMenuIcon(si.icon, sx + 4, iy + 4)
       drawText(sx + 22, iy + 4, si.label, C_BLACK, SMLSIZE)
-      systemMenuRects.items[i] = { x = sx + 3, y = iy, w = sW - 6, h = itemH, action = si.action }
+      systemMenuRects.items[i] = { x = sx + 3, y = iy, w = sW - 6, h = itemH, action = si.action, icon = si.icon, label = si.label }
     end
   else
     systemMenuRects = {}
