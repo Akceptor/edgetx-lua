@@ -2230,6 +2230,7 @@ end
 ---------------------------------------------------------------------
 -- CONTEXT MENU (LONG PRESS)
 ---------------------------------------------------------------------
+local recycleBin -- forward decl: defined below with folder helpers
 local function openContextMenu(target, px, py)
   startOpen = false
   gamesOpen = false
@@ -2715,7 +2716,7 @@ end
 
 -- Recycle-bin operations, gathered in one table to stay under the 200-local
 -- cap: find(), moveTo(), recover(), purge(), location()
-local recycleBin = {}
+recycleBin = {}
 function recycleBin.find()
   for _, f in ipairs(DESKTOP_FOLDERS or {}) do
     if f.recycle then return f end
@@ -2932,7 +2933,7 @@ end
 
 -- Icon picker: choose from available icon glyphs for a link
 openIconPickerDialog = function(link)
-  local ICON_CHOICES = { "link", "notepad", "calc", "sounds", "calendar", "tools", "myradio", "doom", "doom3d", "folder" }
+  local ICON_CHOICES = { "link", "notepad", "calc", "sounds", "calendar", "tools", "myradio", "doom", "doom3d", "folder", "star", "warning", "info", "clock", "disk", "music", "gamepad", "globe", "wrench", "heart" }
   local w = math.min(W - 16, 4 * ICON_CELL_W + 40)
   local rows = math.ceil(#ICON_CHOICES / 4)
   local h = math.min(DESK_H - 16, TITLE_H + 12 + rows * ICON_CELL_H + 8)
@@ -3137,6 +3138,70 @@ drawIconGraphic = function(id, x, y)
     drawRectFill(ix + 7, iy + 20, 2, 2, C_WHITE)
     drawRectFill(ix + 6, iy + 18, 5, 2, C_WHITE)
     drawRectFill(ix + 9, iy + 18, 2, 5, C_WHITE)
+  elseif id == "star" then
+    -- five-point star
+    drawRectFill(ix + 11, iy + 2, 6, 6, C_YELLOW)
+    drawRectFill(ix + 7, iy + 8, 14, 6, C_YELLOW)
+    drawRectFill(ix + 9, iy + 14, 4, 8, C_YELLOW)
+    drawRectFill(ix + 15, iy + 14, 4, 8, C_YELLOW)
+  elseif id == "warning" then
+    -- triangle with exclamation
+    drawRectFill(ix + 10, iy + 2, 8, 6, C_YELLOW)
+    drawRectFill(ix + 6, iy + 8, 16, 6, C_YELLOW)
+    drawRectFill(ix + 2, iy + 14, 24, 10, C_YELLOW)
+    drawRectFill(ix + 12, iy + 6, 4, 10, C_BLACK)
+    drawRectFill(ix + 12, iy + 18, 4, 4, C_BLACK)
+  elseif id == "info" then
+    -- circle with i
+    drawRectFill(ix + 6, iy + 2, 16, 24, C_BLUE)
+    drawRectFill(ix + 13, iy + 6, 4, 4, C_WHITE)
+    drawRectFill(ix + 13, iy + 12, 4, 10, C_WHITE)
+  elseif id == "clock" then
+    -- clock face with hands
+    drawRectFill(ix + 4, iy + 2, 20, 24, C_FACE)
+    drawRectOutline(ix + 4, iy + 2, 20, 24, C_BLACK)
+    drawRectFill(ix + 13, iy + 6, 2, 10, C_BLACK)
+    drawRectFill(ix + 13, iy + 14, 6, 2, C_BLACK)
+  elseif id == "disk" then
+    -- floppy disk
+    drawRectFill(ix + 3, iy + 2, 22, 24, C_DARK)
+    drawRectOutline(ix + 3, iy + 2, 22, 24, C_BLACK)
+    drawRectFill(ix + 8, iy + 2, 12, 8, C_LIGHT)
+    drawRectFill(ix + 16, iy + 3, 3, 6, C_SHADOW)
+    drawRectFill(ix + 7, iy + 14, 14, 10, C_FACE)
+  elseif id == "music" then
+    -- music note
+    drawRectFill(ix + 14, iy + 2, 3, 18, C_BLACK)
+    drawRectFill(ix + 17, iy + 2, 6, 3, C_BLACK)
+    drawRectFill(ix + 8, iy + 16, 8, 8, C_BLACK)
+  elseif id == "gamepad" then
+    -- game controller
+    drawRectFill(ix + 4, iy + 8, 20, 12, C_FACE)
+    drawRectOutline(ix + 4, iy + 8, 20, 12, C_BLACK)
+    drawRectFill(ix + 7, iy + 11, 6, 6, C_DARK)
+    drawRectFill(ix + 16, iy + 11, 4, 3, C_GREEN)
+    drawRectFill(ix + 16, iy + 15, 4, 3, C_RED)
+  elseif id == "globe" then
+    -- globe / internet
+    drawRectFill(ix + 4, iy + 2, 20, 24, C_BLUE)
+    drawRectOutline(ix + 4, iy + 2, 20, 24, C_BLACK)
+    drawHLine(ix + 6, iy + 10, 16, C_LIGHT)
+    drawHLine(ix + 6, iy + 18, 16, C_LIGHT)
+    drawRectFill(ix + 13, iy + 2, 2, 24, C_LIGHT)
+  elseif id == "wrench" then
+    -- wrench / settings
+    drawRectFill(ix + 6, iy + 4, 4, 18, C_DARK)
+    drawRectFill(ix + 4, iy + 2, 8, 6, C_DARK)
+    drawRectFill(ix + 14, iy + 16, 4, 8, C_DARK)
+    drawRectFill(ix + 12, iy + 20, 8, 6, C_DARK)
+  elseif id == "heart" then
+    -- heart
+    drawRectFill(ix + 5, iy + 4, 8, 8, C_RED)
+    drawRectFill(ix + 15, iy + 4, 8, 8, C_RED)
+    drawRectFill(ix + 5, iy + 10, 18, 6, C_RED)
+    drawRectFill(ix + 7, iy + 14, 14, 6, C_RED)
+    drawRectFill(ix + 9, iy + 18, 10, 4, C_RED)
+    drawRectFill(ix + 11, iy + 20, 6, 4, C_RED)
   end
 end
 
