@@ -82,6 +82,9 @@ local DESKTOP_ICONS -- desktop icons; positions persisted in config
 -- members: icon ids, or "@"..folderName for a nested folder member
 local DESKTOP_FOLDERS = {} -- { { name, x, y, members = { <icon id> | "@"..folderName } } }; persisted in config line 6
 local RECYCLE_NAME = "Recycle"
+-- link helpers live in one table: the main chunk sits at 194/200 locals
+-- (luac -p enforces the cap), so they are fields, not top-level locals
+local links = {}
 
 -- Page>/< focus-switch events; raw codes measured with TOOLS/EventProbe.lua
 -- on this radio (Page> = 516, Page< = 515). nil = disabled.
@@ -351,7 +354,7 @@ local function saveConfig()
       .. (f.recycle and "|r" or "")
   end
   local cfgStr = string.format(
-    "%s\n%s\n%s\n%d,%d,%d\n%s\n%s\n",
+    "%s\n%s\n%s\n%d,%d,%d\n%s\n%s\n%s\n",
     wallpaper.mode,
     wallpaper.value,
     uiTheme,
@@ -359,7 +362,8 @@ local function saveConfig()
     clockCfg.showSec and 1 or 0,
     clockCfg.hourOffset or 0,
     table.concat(pos, ";"),
-    table.concat(fold, ";")
+    table.concat(fold, ";"),
+    links.serialize()
   )
   writeAll(CFG_PATH, cfgStr)
 end
@@ -410,7 +414,7 @@ local function applyWallpaper(mode, value, skipSave)
 end
 
 local function loadConfig()
-  local data = readAll(CFG_PATH, 512)
+  local data = readAll(CFG_PATH, 2048)
   if data and data ~= "" then
     local lines = {}
     for ln in string.gmatch(data .. "\n", "([^\r\n]*)\r?\n") do
@@ -430,6 +434,8 @@ local function loadConfig()
         clockCfg.hourOffset = clamp(tonumber(off) or 0, -12, 12)
       end
     end
+    -- restore links before the line-5 loop so saved positions apply to them
+    if lines[7] then links.restore(lines[7]) end
     if lines[5] and lines[5] ~= "" then
       for e in string.gmatch(lines[5], "([^;]+)") do
         local id, x, y = string.match(e, "^([%w_]+)=(-?%d+),(-?%d+)$")
@@ -2524,6 +2530,42 @@ local function resolveMember(id)
     return folderByName(string.sub(id, 2))
   end
   return memberById(id)
+end
+
+-- Desktop shortcut ("link") helpers, fields on the one `links` table:
+-- make(), serialize(), restore()
+links.make = function(id, label, x, y, target)
+  return {
+    id = id, label = label, x = x, y = y,
+    isLink = true, target = target,
+    action = function() launchToolScript(target, label) end,
+  }
+end
+
+links.serialize = function()
+  local list = {}
+  for _, ic in ipairs(DESKTOP_ICONS or {}) do
+    if ic.isLink and ic.target and not string.find(ic.target, "[;|=@\r\n]") then
+      list[#list + 1] = ic.id .. "|" .. (ic.label or "") .. "|" .. ic.target
+    end
+  end
+  return table.concat(list, ";")
+end
+
+links.restore = function(line)
+  if not line or line == "" then return end
+  for entry in string.gmatch(line, "([^;]+)") do
+    local id, label, target = string.match(entry, "^([%w_]+)|([^|]*)|(.*)$")
+    if id and not memberById(id) and target ~= "" and string.sub(target, 1, 1) == "/"
+       and not string.find(target, "[|=@%c]") then
+      label = string.gsub(label or "", "[;|=@%c]", "")
+      label = string.gsub(label, "^%s+", "")
+      label = string.gsub(label, "%s+$", "")
+      if #label > 20 then label = string.sub(label, 1, 20) end
+      -- placeholder position: the config line-5 loop overwrites it after restore
+      DESKTOP_ICONS[#DESKTOP_ICONS + 1] = links.make(id, label, 2, 2, target)
+    end
+  end
 end
 
 -- the folder that holds f as a member, or nil
