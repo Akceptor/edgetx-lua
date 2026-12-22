@@ -2420,7 +2420,9 @@ local function uniqueFolderName(base, exclude)
   end
 end
 
-local function findFreeSlot()
+-- noFallback: return nil instead of the overlapping fallback coordinate
+-- (callers that must not stack items on a full desktop pass true)
+local function findFreeSlot(noFallback)
   local function occupied(x, y)
     for _, ic in ipairs(DESKTOP_ICONS) do
       if ic.onDesktop ~= false and math.abs(ic.x - x) < ICON_CELL_W and math.abs(ic.y - y) < ICON_CELL_H then
@@ -2442,6 +2444,7 @@ local function findFreeSlot()
       if not occupied(x, y) then return x, y end
     end
   end
+  if noFallback then return nil end
   local n = #DESKTOP_FOLDERS * 6
   return 2 + n % 40, 2 + n % 40
 end
@@ -2599,12 +2602,19 @@ links.labelFor = function(name)
 end
 
 links.create = function(item)
+  local x, y = findFreeSlot(true)
+  if not x then
+    setStatus("Desktop full")
+    return
+  end
   local n = 1
   while memberById("link" .. n) do n = n + 1 end
-  local x, y = findFreeSlot()
   DESKTOP_ICONS[#DESKTOP_ICONS + 1] = links.make("link" .. n, links.labelFor(item.name), x, y, item.path)
   saveConfig()
-  setStatus("Link created")
+  -- mirrors the serialize() guard: a target with cfg delimiters works in-session
+  -- but is dropped on save, so say so at creation time instead of lying
+  local savable = item.path and not string.find(item.path, "[;|=@\r\n]")
+  setStatus(savable and "Link created" or "Link created (not saved)")
 end
 
 -- the folder that holds f as a member, or nil
@@ -3040,8 +3050,9 @@ local function drawDesktopIcons()
     if ic.onDesktop ~= false and not (iconDrag and iconDrag.icon == ic) then
       drawIconGraphic(ic.id, ic.x, ic.y)
       -- Label with dark shadow for readability on any wallpaper
-      drawText(ic.x + 29, ic.y + 35, ic.label, C_BLACK, SMLSIZE + CENTER)
-      drawText(ic.x + 28, ic.y + 34, ic.label, C_WHITE, SMLSIZE + CENTER)
+      local lbl = fitText(ic.label, ICON_CELL_W)
+      drawText(ic.x + 29, ic.y + 35, lbl, C_BLACK, SMLSIZE + CENTER)
+      drawText(ic.x + 28, ic.y + 34, lbl, C_WHITE, SMLSIZE + CENTER)
     end
   end
   for _, f in ipairs(DESKTOP_FOLDERS or {}) do
