@@ -909,6 +909,9 @@ openMyRadio = function(initialPath)
           local rw = math.max(56, math.min(90, math.floor(cw * 0.18)))
           drawButton(bx, ay, rw, BTN_H, "Run", false, C_GREEN)
           st.rects.actRun = { x = bx, y = ay, w = rw, h = BTN_H }
+          local lw = math.max(92, math.min(140, math.floor(cw * 0.32)))
+          drawButton(bx + rw + 4, ay, lw, BTN_H, "Create link", false, C_NAVY)
+          st.rects.actLink = { x = bx + rw + 4, y = ay, w = lw, h = BTN_H }
         elseif isImageExt(ext) then
           local wdw = math.max(96, math.min(160, math.floor(cw * 0.31)))
           drawButton(bx, ay, wdw, BTN_H, "Set Wallpaper", false, C_NAVY)
@@ -955,6 +958,12 @@ openMyRadio = function(initialPath)
       if r.actRun and hitRect(tx, ty, r.actRun.x, r.actRun.y, r.actRun.w, r.actRun.h) then
         local item = st.entries[st.selected]
         if item then launchToolScript(item.path, item.name) end
+        return
+      end
+
+      if r.actLink and hitRect(tx, ty, r.actLink.x, r.actLink.y, r.actLink.w, r.actLink.h) then
+        local item = st.entries[st.selected]
+        if item then links.create(item) end
         return
       end
 
@@ -2568,6 +2577,36 @@ links.restore = function(line)
   end
 end
 
+links.labelFor = function(name)
+  local base = tostring(name or "")
+  if string.lower(string.sub(base, -4)) == ".lua" then base = string.sub(base, 1, #base - 4) end
+  base = string.gsub(base, "[;|=@%c]", "")
+  base = string.gsub(base, "^%s+", "")
+  base = string.gsub(base, "%s+$", "")
+  if #base > 14 then base = string.sub(base, 1, 14) end
+  local function taken(label)
+    for _, ic in ipairs(DESKTOP_ICONS or {}) do
+      if ic.isLink and ic.label == label then return true end
+    end
+    return false
+  end
+  if not taken(base) then return base end
+  for n = 2, 99 do
+    local cand = base .. " (" .. n .. ")"
+    if #cand <= 20 and not taken(cand) then return cand end
+  end
+  return base .. " (99)"
+end
+
+links.create = function(item)
+  local n = 1
+  while memberById("link" .. n) do n = n + 1 end
+  local x, y = findFreeSlot()
+  DESKTOP_ICONS[#DESKTOP_ICONS + 1] = links.make("link" .. n, links.labelFor(item.name), x, y, item.path)
+  saveConfig()
+  setStatus("Link created")
+end
+
 -- the folder that holds f as a member, or nil
 local function parentFolderOf(f)
   local ref = "@" .. f.name
@@ -2891,6 +2930,20 @@ drawIconGraphic = function(id, x, y)
     drawRectFill(ix + 9, iy + 8, 2, 11, C_DARK)
     drawRectFill(ix + 13, iy + 8, 2, 11, C_DARK)
     drawRectFill(ix + 17, iy + 8, 2, 11, C_DARK)
+  elseif string.sub(id, 1, 4) == "link" then
+    -- Win-style shortcut: sheet + text lines + corner arrow badge
+    drawRectFill(ix + 2, iy + 1, 18, 24, C_WHITE)
+    drawRectOutline(ix + 2, iy + 1, 18, 24, C_BLACK)
+    drawHLine(ix + 5, iy + 6, 12, C_SHADOW)
+    drawHLine(ix + 5, iy + 10, 12, C_SHADOW)
+    drawHLine(ix + 5, iy + 14, 8, C_SHADOW)
+    drawRectFill(ix, iy + 17, 11, 11, C_BLUE)
+    drawRectOutline(ix, iy + 17, 11, 11, C_BLACK)
+    drawRectFill(ix + 3, iy + 24, 2, 2, C_WHITE)
+    drawRectFill(ix + 5, iy + 22, 2, 2, C_WHITE)
+    drawRectFill(ix + 7, iy + 20, 2, 2, C_WHITE)
+    drawRectFill(ix + 6, iy + 18, 5, 2, C_WHITE)
+    drawRectFill(ix + 9, iy + 18, 2, 5, C_WHITE)
   end
 end
 
