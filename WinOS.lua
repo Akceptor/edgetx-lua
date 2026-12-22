@@ -2233,7 +2233,29 @@ local function openContextMenu(target, px, py)
   gamesOpen = false
   systemOpen = false
   local items
-  if target == "clock" then
+  if target == "recycle" then
+    local rec = recycleBin.find()
+    local count = rec and #(rec.members or {}) or 0
+    items = {
+      { label = "Clear all (" .. count .. ")", action = function()
+          if count == 0 then setStatus("Recycle already empty"); return end
+          for _, ref in ipairs(rec.members or {}) do
+            -- resolve and purge each member
+            local found = false
+            for _, ic in ipairs(DESKTOP_ICONS or {}) do
+              if ic.id == ref then recycleBin.purge(ic); found = true; break end
+            end
+            if not found then
+              for _, fd in ipairs(DESKTOP_FOLDERS or {}) do
+                if ("@" .. fd.name) == ref then recycleBin.purge(fd); found = true; break end
+              end
+            end
+          end
+          saveConfig()
+          setStatus("Recycle cleared")
+        end },
+    }
+  elseif target == "clock" then
     items = {
       { label = clockCfg.use24h and "> 24-Hour" or "  24-Hour",
         action = function() clockCfg.use24h = true;  saveConfig(); setStatus("Clock: 24-hour format") end },
@@ -3512,8 +3534,9 @@ local function handleDesktopTouch(event, t)
           holdState = { x = tx, y = ty, startTick = getTime(), target = "icon", icon = hitIcon, fired = false }
         end
       elseif hitFolder then
-        -- Recycle bin itself: no long-press menu (just opens on tap)
-        if not hitFolder.recycle then
+        if hitFolder.recycle then
+          holdState = { x = tx, y = ty, startTick = getTime(), target = "recycle", folder = hitFolder, fired = false }
+        else
           holdState = { x = tx, y = ty, startTick = getTime(), target = "folder", folder = hitFolder, fired = false }
         end
       elseif hitRect(tx, ty, clockRect.x, clockRect.y, clockRect.w, clockRect.h) then
@@ -3922,6 +3945,8 @@ local function run(event, touchState)
       end
     elseif target == "clock" then
       openContextMenu("clock", hx, hy)
+    elseif target == "recycle" then
+      openContextMenu("recycle", hx, hy)
     elseif target == "desktop" then
       openContextMenu("desktop", hx, hy)
     elseif target == "folderspace" then
