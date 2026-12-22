@@ -2931,13 +2931,13 @@ openRenameLinkDialog = function(link)
   })
 end
 
--- Icon picker: scrollable container with side scroll; roller-click accepts
+-- Icon picker: 4x4 grid container (folder-style), side scroll, roller-click accepts
 openIconPickerDialog = function(link)
   local ICON_CHOICES = { "link", "notepad", "calc", "sounds", "calendar", "tools", "myradio", "doom", "doom3d", "folder", "star", "warning", "info", "clock", "disk", "music", "gamepad", "globe", "wrench", "heart" }
   local scrollW = 18
-  local w = math.min(W - 16, 4 * ICON_CELL_W + scrollW + 20)
   local visRows = 4
-  local h = math.min(DESK_H - 16, TITLE_H + 8 + visRows * ICON_CELL_H + 8)
+  local w = math.min(W - 8, 4 * ICON_CELL_W + scrollW + 24)
+  local h = math.min(DESK_H - 8, TITLE_H + 7 + visRows * ICON_CELL_H + 8)
   local win = openWindow({
     id = "pickicon",
     title = "Pick Icon",
@@ -2948,24 +2948,23 @@ openIconPickerDialog = function(link)
     draw = function(win, cx, cy, cw, ch)
       local st = win.state
       st.rects = {}
-      local listW = cw - scrollW - 4
       local maxScroll = math.max(0, #ICON_CHOICES - visRows)
       st.scroll = clamp(st.scroll, 0, maxScroll)
-      -- draw visible icons centered in the list area
-      local cellW = math.floor(listW / 4)
+      local listW = cw - scrollW - 4
       for i = st.scroll + 1, math.min(#ICON_CHOICES, st.scroll + visRows) do
         local vi = i - st.scroll
         local col = (vi - 1) % 4
         local row = math.floor((vi - 1) / 4)
-        local ix = cx + 4 + col * cellW + math.floor((cellW - ICON_CELL_W) / 2)
-        local iy = cy + 6 + row * ICON_CELL_H
-        local rx, ry = ix - 14, iy - 2
-        -- highlight selected
+        local ix = cx + 4 + col * ICON_CELL_W
+        local iy = cy + 4 + row * ICON_CELL_H
         if st.selected == i then
-          drawRectFill(ix - 2, iy - 2, ICON_CELL_W + 2, ICON_CELL_H - 2, C_NAVY)
+          drawRectFill(ix, iy, ICON_CELL_W - 2, ICON_CELL_H - 2, C_NAVY)
         end
-        drawIconGraphic(ICON_CHOICES[i], rx, ry)
-        st.rects[#st.rects + 1] = { x = rx, y = ry, w = ICON_CELL_W - 2, h = ICON_CELL_H - 2, icon = ICON_CHOICES[i], idx = i }
+        drawIconGraphic(ICON_CHOICES[i], ix, iy)
+        local lbl = fitText(ICON_CHOICES[i], ICON_CELL_W)
+        drawText(ix + 29, iy + 35, lbl, C_BLACK, SMLSIZE + CENTER)
+        drawText(ix + 28, iy + 34, lbl, st.selected == i and C_WHITE or C_BLACK, SMLSIZE + CENTER)
+        st.rects[#st.rects + 1] = { x = ix, y = iy, w = ICON_CELL_W - 2, h = ICON_CELL_H - 2, icon = ICON_CHOICES[i], idx = i }
       end
       -- side scroll bar
       local sx = cx + cw - scrollW - 2
@@ -2975,24 +2974,21 @@ openIconPickerDialog = function(link)
       local btnH = 16
       drawButton(sx, sy, scrollW, btnH, "^", false, C_BLACK)
       drawButton(sx, sy + sh - btnH, scrollW, btnH, "v", false, C_BLACK)
-      st.rects.scrollUp = { x = sx, y = sy, w = scrollW, h = btnH }
-      st.rects.scrollDn = { x = sx, y = sy + sh - btnH, w = scrollW, h = btnH }
+      st.rects[#st.rects + 1] = { scrollUp = true, x = sx, y = sy, w = scrollW, h = btnH }
+      st.rects[#st.rects + 1] = { scrollDn = true, x = sx, y = sy + sh - btnH, w = scrollW, h = btnH }
     end,
     onTouch = function(win, event, tx, ty)
       if event ~= EVT_TOUCH_TAP then return end
       local st = win.state
-      local r = st.rects
-      if r.scrollUp and hitRect(tx, ty, r.scrollUp.x, r.scrollUp.y, r.scrollUp.w, r.scrollUp.h) then
-        st.scroll = math.max(0, st.scroll - visRows)
-        return
-      end
-      if r.scrollDn and hitRect(tx, ty, r.scrollDn.x, r.scrollDn.y, r.scrollDn.w, r.scrollDn.h) then
-        st.scroll = st.scroll + visRows
-        return
-      end
-      for _, rr in ipairs(r) do
-        if type(rr) == "table" and rr.icon and hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
-          st.selected = rr.idx
+      for _, rr in ipairs(st.rects) do
+        if hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
+          if rr.scrollUp then
+            st.scroll = math.max(0, st.scroll - visRows)
+          elseif rr.scrollDn then
+            st.scroll = st.scroll + visRows
+          elseif rr.icon then
+            st.selected = rr.idx
+          end
           return
         end
       end
