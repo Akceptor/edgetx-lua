@@ -2931,43 +2931,84 @@ openRenameLinkDialog = function(link)
   })
 end
 
--- Icon picker: choose from available icon glyphs for a link
+-- Icon picker: scrollable container with side scroll; roller-click accepts
 openIconPickerDialog = function(link)
   local ICON_CHOICES = { "link", "notepad", "calc", "sounds", "calendar", "tools", "myradio", "doom", "doom3d", "folder", "star", "warning", "info", "clock", "disk", "music", "gamepad", "globe", "wrench", "heart" }
-  local w = math.min(W - 16, 4 * ICON_CELL_W + 40)
-  local rows = math.ceil(#ICON_CHOICES / 4)
-  local h = math.min(DESK_H - 16, TITLE_H + 12 + rows * ICON_CELL_H + 8)
+  local scrollW = 18
+  local w = math.min(W - 16, 4 * ICON_CELL_W + scrollW + 20)
+  local visRows = 4
+  local h = math.min(DESK_H - 16, TITLE_H + 8 + visRows * ICON_CELL_H + 8)
   local win = openWindow({
     id = "pickicon",
     title = "Pick Icon",
     w = w, h = h,
     x = math.floor((W - w) / 2),
     y = math.floor((DESK_H - h) / 2),
-    state = { rects = {} },
+    state = { scroll = 0, selected = nil, rects = {} },
     draw = function(win, cx, cy, cw, ch)
       local st = win.state
       st.rects = {}
-      for i, ico in ipairs(ICON_CHOICES) do
-        local col = (i - 1) % 4
-        local row = math.floor((i - 1) / 4)
-        local ix = cx + 8 + col * ICON_CELL_W
-        local iy = cy + 8 + row * ICON_CELL_H
+      local listW = cw - scrollW - 4
+      local maxScroll = math.max(0, #ICON_CHOICES - visRows)
+      st.scroll = clamp(st.scroll, 0, maxScroll)
+      -- draw visible icons centered in the list area
+      local cellW = math.floor(listW / 4)
+      for i = st.scroll + 1, math.min(#ICON_CHOICES, st.scroll + visRows) do
+        local vi = i - st.scroll
+        local col = (vi - 1) % 4
+        local row = math.floor((vi - 1) / 4)
+        local ix = cx + 4 + col * cellW + math.floor((cellW - ICON_CELL_W) / 2)
+        local iy = cy + 6 + row * ICON_CELL_H
         local rx, ry = ix - 14, iy - 2
-        drawIconGraphic(ico, rx, ry)
-        local lbl = fitText(ico, ICON_CELL_W - 4)
-        drawText(ix + 2, iy + 35, lbl, C_BLACK, SMLSIZE + CENTER)
-        st.rects[i] = { x = rx, y = ry, w = ICON_CELL_W - 2, h = ICON_CELL_H - 2, icon = ico }
+        -- highlight selected
+        if st.selected == i then
+          drawRectFill(ix - 2, iy - 2, ICON_CELL_W + 2, ICON_CELL_H - 2, C_NAVY)
+        end
+        drawIconGraphic(ICON_CHOICES[i], rx, ry)
+        st.rects[#st.rects + 1] = { x = rx, y = ry, w = ICON_CELL_W - 2, h = ICON_CELL_H - 2, icon = ICON_CHOICES[i], idx = i }
       end
+      -- side scroll bar
+      local sx = cx + cw - scrollW - 2
+      local sy = cy + 4
+      local sh = ch - 8
+      drawBevelBox(sx, sy, scrollW, sh, false, C_SHADOW)
+      local btnH = 16
+      drawButton(sx, sy, scrollW, btnH, "^", false, C_BLACK)
+      drawButton(sx, sy + sh - btnH, scrollW, btnH, "v", false, C_BLACK)
+      st.rects.scrollUp = { x = sx, y = sy, w = scrollW, h = btnH }
+      st.rects.scrollDn = { x = sx, y = sy + sh - btnH, w = scrollW, h = btnH }
     end,
     onTouch = function(win, event, tx, ty)
       if event ~= EVT_TOUCH_TAP then return end
-      for _, r in ipairs(win.state.rects) do
-        if hitRect(tx, ty, r.x, r.y, r.w, r.h) then
-          link.iconId = r.icon
-          saveConfig()
-          closeWindow(win)
+      local st = win.state
+      local r = st.rects
+      if r.scrollUp and hitRect(tx, ty, r.scrollUp.x, r.scrollUp.y, r.scrollUp.w, r.scrollUp.h) then
+        st.scroll = math.max(0, st.scroll - visRows)
+        return
+      end
+      if r.scrollDn and hitRect(tx, ty, r.scrollDn.x, r.scrollDn.y, r.scrollDn.w, r.scrollDn.h) then
+        st.scroll = st.scroll + visRows
+        return
+      end
+      for _, rr in ipairs(r) do
+        if type(rr) == "table" and rr.icon and hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
+          st.selected = rr.idx
           return
         end
+      end
+    end,
+    onEvent = function(win, event)
+      local st = win.state
+      if EVT_VIRTUAL_NEXT and event == EVT_VIRTUAL_NEXT then
+        st.selected = st.selected and math.min(#ICON_CHOICES, st.selected + 1) or 1
+        if st.selected > st.scroll + visRows then st.scroll = st.selected - visRows end
+      elseif EVT_VIRTUAL_PREV and event == EVT_VIRTUAL_PREV then
+        st.selected = st.selected and math.max(1, st.selected - 1) or 1
+        if st.selected - 1 < st.scroll then st.scroll = math.max(0, st.selected - 1) end
+      elseif EVT_VIRTUAL_ENTER and event == EVT_VIRTUAL_ENTER and st.selected then
+        link.iconId = ICON_CHOICES[st.selected]
+        saveConfig()
+        closeWindow(win)
       end
     end,
   })
@@ -2995,21 +3036,20 @@ local function openItemContextMenu(item, loc, px, py)
         end },
     }
   else
-    items = {
-      { label = "Delete", action = function()
-          recycleBin.moveTo(item)
-          saveConfig()
-          setStatus("Moved to Recycle")
-        end },
-    }
+    items = {}
     if item.isLink then
-      items[#items + 1] = { label = "Rename", action = function()
-          openRenameLinkDialog(item)
-        end }
       items[#items + 1] = { label = "Pick icon", action = function()
           openIconPickerDialog(item)
         end }
+      items[#items + 1] = { label = "Rename", action = function()
+          openRenameLinkDialog(item)
+        end }
     end
+    items[#items + 1] = { label = "Delete", action = function()
+        recycleBin.moveTo(item)
+        saveConfig()
+        setStatus("Moved to Recycle")
+      end }
   end
   local mw = 132
   local itemH = 22
