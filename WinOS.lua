@@ -2596,6 +2596,8 @@ local BUILTIN_ACTIONS = {
   tools = function() openToolsRunner() end,
   doom = function() openDoomApp() end,
   doom3d = function() openDoom3DApp() end,
+  keys = function() openKeysApp() end,
+  led = function() launchFirstAvailable({ "/SCRIPTS/TOOLS/LED Helper.lua" }, "LED Helper.lua") end,
 }
 
 links.make = function(id, label, x, y, target)
@@ -2716,7 +2718,7 @@ end
 
 -- Recycle-bin operations, gathered in one table to stay under the 200-local
 -- cap: find(), moveTo(), recover(), purge(), location()
-recycleBin = {}
+recycleBin = {} -- populates the forward-declared local at line 2233
 function recycleBin.find()
   for _, f in ipairs(DESKTOP_FOLDERS or {}) do
     if f.recycle then return f end
@@ -2933,7 +2935,7 @@ end
 
 -- Icon picker: 4x4 grid container (folder-style), side scroll, roller-click accepts
 openIconPickerDialog = function(link)
-  local ICON_CHOICES = { "link", "notepad", "calc", "sounds", "calendar", "tools", "myradio", "doom", "doom3d", "folder", "star", "warning", "info", "clock", "disk", "music", "gamepad", "globe", "wrench", "heart" }
+  local ICON_CHOICES = { "link", "notepad", "calc", "sounds", "calendar", "tools", "myradio", "doom", "doom3d", "folder", "star", "warning", "info", "clock", "disk", "music", "gamepad", "globe", "wrench", "heart", "carred", "cargreen", "airplane", "radiotower" }
   local scrollW = 18
   local cols = 4
   local visRows = 4
@@ -2967,7 +2969,7 @@ openIconPickerDialog = function(link)
         drawText(ix + 28, iy + 34, lbl, st.selected == i and C_WHITE or C_BLACK, SMLSIZE + CENTER)
         st.rects[#st.rects + 1] = { x = ix, y = iy, w = ICON_CELL_W - 2, h = ICON_CELL_H - 2, icon = ICON_CHOICES[i], idx = i }
       end
-      -- side scroll bar
+      -- side scroll bar with thumb
       local sx = cx + cw - scrollW - 2
       local sy = cy + 4
       local sh = ch - 8
@@ -2975,6 +2977,14 @@ openIconPickerDialog = function(link)
       local btnH = 16
       drawButton(sx, sy, scrollW, btnH, "^", false, C_BLACK)
       drawButton(sx, sy + sh - btnH, scrollW, btnH, "v", false, C_BLACK)
+      -- thumb reflects position in list
+      local trackY = sy + btnH + 2
+      local trackH = sh - btnH * 2 - 4
+      local totalPages = math.max(1, math.ceil(#ICON_CHOICES / perPage))
+      local thumbH = math.max(8, math.floor(trackH / totalPages))
+      local thumbY = trackY + math.floor((trackH - thumbH) * st.scroll / math.max(1, #ICON_CHOICES - perPage))
+      drawRectFill(sx + 4, thumbY, scrollW - 8, thumbH, C_LIGHT)
+      drawRectOutline(sx + 4, thumbY, scrollW - 8, thumbH, C_DARK)
       st.rects[#st.rects + 1] = { scrollUp = true, x = sx, y = sy, w = scrollW, h = btnH }
       st.rects[#st.rects + 1] = { scrollDn = true, x = sx, y = sy + sh - btnH, w = scrollW, h = btnH }
     end,
@@ -3240,6 +3250,39 @@ drawIconGraphic = function(id, x, y)
     drawRectFill(ix + 7, iy + 14, 14, 6, C_RED)
     drawRectFill(ix + 9, iy + 18, 10, 4, C_RED)
     drawRectFill(ix + 11, iy + 20, 6, 4, C_RED)
+  elseif id == "carred" then
+    -- red car: body + wheels
+    drawRectFill(ix + 3, iy + 10, 22, 8, C_RED)
+    drawRectOutline(ix + 3, iy + 10, 22, 8, C_BLACK)
+    drawRectFill(ix + 7, iy + 6, 14, 6, C_RED)
+    drawRectOutline(ix + 7, iy + 6, 14, 6, C_BLACK)
+    drawRectFill(ix + 5, iy + 18, 5, 4, C_DARK)
+    drawRectFill(ix + 18, iy + 18, 5, 4, C_DARK)
+  elseif id == "cargreen" then
+    -- green car: body + wheels
+    drawRectFill(ix + 3, iy + 10, 22, 8, C_GREEN)
+    drawRectOutline(ix + 3, iy + 10, 22, 8, C_BLACK)
+    drawRectFill(ix + 7, iy + 6, 14, 6, C_GREEN)
+    drawRectOutline(ix + 7, iy + 6, 14, 6, C_BLACK)
+    drawRectFill(ix + 5, iy + 18, 5, 4, C_DARK)
+    drawRectFill(ix + 18, iy + 18, 5, 4, C_DARK)
+  elseif id == "airplane" then
+    -- airplane: fuselage + wings + tail
+    drawRectFill(ix + 12, iy + 2, 4, 22, C_FACE)
+    drawRectOutline(ix + 12, iy + 2, 4, 22, C_BLACK)
+    drawRectFill(ix + 4, iy + 10, 20, 4, C_FACE)
+    drawRectOutline(ix + 4, iy + 10, 20, 4, C_BLACK)
+    drawRectFill(ix + 9, iy + 20, 10, 4, C_FACE)
+    drawRectOutline(ix + 9, iy + 20, 10, 4, C_BLACK)
+    drawRectFill(ix + 13, iy, 2, 4, C_RED)
+  elseif id == "radiotower" then
+    -- radio tower: mast + waves
+    drawRectFill(ix + 13, iy + 2, 2, 22, C_DARK)
+    drawRectFill(ix + 10, iy + 22, 8, 4, C_DARK)
+    drawHLine(ix + 6, iy + 6, 4, C_SHADOW)
+    drawHLine(ix + 18, iy + 6, 4, C_SHADOW)
+    drawHLine(ix + 4, iy + 12, 6, C_SHADOW)
+    drawHLine(ix + 18, iy + 12, 6, C_SHADOW)
   end
 end
 
@@ -3675,7 +3718,7 @@ local function handleDesktopTouch(event, t)
           end
           if hitMember then
             holdState = hitMember
-          elseif not win.state.folder.recycle then
+          elseif win.state.folder and not win.state.folder.recycle then
             holdState = { x = tx, y = ty, startTick = getTime(), target = "folderspace",
               folder = win.state.folder, fired = false }
           end
