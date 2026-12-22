@@ -2242,8 +2242,9 @@ local function openContextMenu(target, px, py)
     items = {
       { label = "Clear all (" .. count .. ")", action = function()
           if count == 0 then setStatus("Recycle already empty"); return end
-          for _, ref in ipairs(rec.members or {}) do
-            -- resolve and purge each member
+          local refs = {}
+          for _, ref in ipairs(rec.members or {}) do refs[#refs + 1] = ref end
+          for _, ref in ipairs(refs) do
             local found = false
             for _, ic in ipairs(DESKTOP_ICONS or {}) do
               if ic.id == ref then recycleBin.purge(ic); found = true; break end
