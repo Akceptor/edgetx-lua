@@ -81,6 +81,7 @@ local PENDING_TAP_TICKS = 10
 local DESKTOP_ICONS -- desktop icons; positions persisted in config
 -- members: icon ids, or "@"..folderName for a nested folder member
 local DESKTOP_FOLDERS = {} -- { { name, x, y, members = { <icon id> | "@"..folderName } } }; persisted in config line 6
+local RECYCLE_NAME = "Recycle"
 
 -- Page>/< focus-switch events; raw codes measured with TOOLS/EventProbe.lua
 -- on this radio (Page> = 516, Page< = 515). nil = disabled.
@@ -2431,13 +2432,15 @@ local function findFreeSlot()
 end
 
 -- rename = existing folder to rename, nil = create a new one
-openNewFolderDialog = function(rename)
+-- parentFolder = create the new folder as a member of this folder instead of
+-- on the desktop (long-press empty space inside a folder window)
+openNewFolderDialog = function(rename, parentFolder)
   local w = math.min(math.floor(W * 0.66), W - 16)
   local h = math.min(math.floor(DESK_H * 0.9), DESK_H - 16)
   local initText = rename and rename.name or "Folder"
   local win = openWindow({
     id = rename and "renamefolder" or "newfolder",
-    title = rename and "Rename Folder" or "New Folder",
+    title = rename and "Rename Folder" or (parentFolder and "New Folder in " .. parentFolder.name or "New Folder"),
     w = w,
     h = h,
     x = math.floor((W - w) / 2),
@@ -2478,7 +2481,11 @@ openNewFolderDialog = function(rename)
             else
               name = uniqueFolderName(name)
               local fx, fy = findFreeSlot()
-              DESKTOP_FOLDERS[#DESKTOP_FOLDERS + 1] = { name = name, x = fx, y = fy, members = {} }
+              local f = { name = name, x = fx, y = fy, members = {} }
+              DESKTOP_FOLDERS[#DESKTOP_FOLDERS + 1] = f
+              if parentFolder then
+                parentFolder.members[#parentFolder.members + 1] = "@" .. name
+              end
             end
             saveConfig()
             closeWindow(win)
@@ -2556,6 +2563,102 @@ local function slotOccupied(x, y, exclude)
   return false
 end
 
+-- Recycle-bin operations, gathered in one table to stay under the 200-local
+-- cap: find(), moveTo(), recover(), purge(), location()
+local recycleBin = {}
+function recycleBin.find()
+  for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+    if f.recycle then return f end
+  end
+  return nil
+end
+-- detach ref from every folder's members (stale "@"ref can never survive)
+function recycleBin.detachFromAll(ref)
+  for _, fd in ipairs(DESKTOP_FOLDERS or {}) do
+    for i, id in ipairs(fd.members or {}) do
+      if id == ref then table.remove(fd.members, i); break end
+    end
+  end
+end
+-- move an item (icon or folder) into the Recycle bin
+function recycleBin.moveTo(item)
+  local rec = recycleBin.find()
+  if not rec then return false end
+  local ref = item.id and item.id or ("@" .. item.name)
+  -- an icon has no parentFolderOf (that is folder-only): find the folder
+  -- whose members list it, if any
+  local par
+  if item.id then
+    for _, fd in ipairs(DESKTOP_FOLDERS or {}) do
+      for _, id in ipairs(fd.members or {}) do
+        if id == item.id then par = fd; break end
+      end
+      if par then break end
+    end
+  else
+    par = parentFolderOf(item)
+  end
+  if par then recycleBin.detachFromAll(ref) end
+  if item.id then item.onDesktop = false end
+  for _, id in ipairs(rec.members or {}) do
+    if id == ref then return true end
+  end
+  rec.members[#rec.members + 1] = ref
+  return true
+end
+-- put an item back on the desktop from the Recycle bin
+function recycleBin.recover(item)
+  local rec = recycleBin.find()
+  if not rec then return false end
+  local ref = item.id and item.id or ("@" .. item.name)
+  for i, id in ipairs(rec.members or {}) do
+    if id == ref then table.remove(rec.members, i); break end
+  end
+  if item.id then item.onDesktop = true end
+  if slotOccupied(item.x, item.y, item) then item.x, item.y = findFreeSlot() end
+  return true
+end
+-- permanently delete an item inside the Recycle bin. Only an empty folder
+-- is allowed: it has no members to orphan.
+function recycleBin.purge(item)
+  local rec = recycleBin.find()
+  if not rec then return false end
+  if not item.id and #(item.members or {}) > 0 then return false end
+  local ref = item.id and item.id or ("@" .. item.name)
+  for i, id in ipairs(rec.members or {}) do
+    if id == ref then table.remove(rec.members, i); break end
+  end
+  if not item.id then
+    for i, fd in ipairs(DESKTOP_FOLDERS or {}) do
+      if fd == item then table.remove(DESKTOP_FOLDERS, i); break end
+    end
+  end
+  return true
+end
+-- where an item lives: "desktop", "folder" (member of some folder), or
+-- "recycle" (inside the Recycle bin). Drives the long-press menu contents.
+function recycleBin.location(item)
+  local rec = recycleBin.find()
+  if rec then
+    local ref = item.id and item.id or ("@" .. item.name)
+    for _, id in ipairs(rec.members or {}) do
+      if id == ref then return "recycle" end
+    end
+  end
+  -- an icon lives in a folder only if some folder lists it; a folder only
+  -- if some folder lists "@"..its name
+  if item.id then
+    for _, fd in ipairs(DESKTOP_FOLDERS or {}) do
+      for _, id in ipairs(fd.members or {}) do
+        if id == item.id then return "folder" end
+      end
+    end
+  elseif parentFolderOf(item) then
+    return "folder"
+  end
+  return "desktop"
+end
+
 local function openFolderWindow(folder)
   local w = math.min(W - 8, 4 * ICON_CELL_W + 24)
   local rows = math.max(2, math.ceil(#(folder.members or {}) / 4))
@@ -2597,11 +2700,14 @@ local function openFolderWindow(folder)
         local rr = st.rects[i]
         if hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
           if st.selected == rr.id then
-            local m = resolveMember(rr.id)
-            if string.sub(rr.id, 1, 1) == "@" then
-              if m then openFolderWindow(m) end
-            elseif m and m.action then
-              m.action()
+            -- inside the Recycle bin items are inert: no launch, no open
+            if not st.folder.recycle then
+              local m = resolveMember(rr.id)
+              if string.sub(rr.id, 1, 1) == "@" then
+                if m then openFolderWindow(m) end
+              elseif m and m.action then
+                m.action()
+              end
             end
           else
             st.selected = rr.id
@@ -2615,67 +2721,55 @@ local function openFolderWindow(folder)
   return win
 end
 
-local function openFolderDeleteConfirm(folder)
-  local w = math.min(math.floor(W * 0.5), W - 16)
-  local h = math.min(math.floor(DESK_H * 0.35), DESK_H - 16)
-  local win = openWindow({
-    id = "folderdel:" .. folder.name,
-    title = "Delete Folder",
-    w = w,
-    h = h,
-    x = math.floor((W - w) / 2),
-    y = math.floor((DESK_H - h) / 2),
-    state = { folder = folder, rects = {} },
-    draw = function(win, cx, cy, cw, ch)
-      local st = win.state
-      st.rects = {}
-      drawRectFill(cx, cy, cw, ch, C_FACE)
-      drawText(cx + 8, cy + 8, "Delete folder '" .. st.folder.name .. "'?", C_BLACK, SMLSIZE)
-      local bw = math.floor((cw - 24) / 2)
-      local by = cy + ch - BTN_H - 6
-      drawButton(cx + 8, by, bw, BTN_H, "Yes", false, C_BLACK)
-      drawButton(cx + 16 + bw, by, bw, BTN_H, "No", false, C_BLACK)
-      st.rects.yes = { x = cx + 8, y = by, w = bw, h = BTN_H }
-      st.rects.no = { x = cx + 16 + bw, y = by, w = bw, h = BTN_H }
-    end,
-    onTouch = function(win, event, tx, ty)
-      if event ~= EVT_TOUCH_TAP then return end
-      local st = win.state
-      if st.rects.yes and hitRect(tx, ty, st.rects.yes.x, st.rects.yes.y, st.rects.yes.w, st.rects.yes.h) then
-        for i, f in ipairs(DESKTOP_FOLDERS) do
-          if f == st.folder then
-            table.remove(DESKTOP_FOLDERS, i)
-            break
-          end
-        end
-        saveConfig()
-        closeWindow(win)
-      elseif st.rects.no and hitRect(tx, ty, st.rects.no.x, st.rects.no.y, st.rects.no.w, st.rects.no.h) then
-        closeWindow(win)
-      end
-    end,
-  })
-  return win
+-- item = DESKTOP_ICONS entry or DESKTOP_FOLDERS entry; loc = "desktop",
+-- "folder" (a member of some folder), or "recycle" (inside the Recycle bin).
+-- Build and show the long-press menu for one item.
+local function openItemContextMenu(item, loc, px, py)
+  startOpen = false
+  gamesOpen = false
+  systemOpen = false
+  local items
+  if loc == "recycle" then
+    items = {
+      { label = "Recover", action = function()
+          recycleBin.recover(item)
+          saveConfig()
+          setStatus("Recovered " .. (item.label or item.name))
+        end },
+    }
+    -- an empty folder in the Recycle bin can be purged for good
+    if not item.id and #(item.members or {}) == 0 then
+      items[#items + 1] = { label = "Delete", action = function()
+          recycleBin.purge(item)
+          saveConfig()
+          setStatus("Deleted " .. (item.label or item.name))
+        end }
+    end
+  else
+    items = {
+      { label = "Delete", action = function()
+          recycleBin.moveTo(item)
+          saveConfig()
+          setStatus("Moved to Recycle")
+        end },
+    }
+  end
+  local mw = 132
+  local itemH = 22
+  local mh = #items * itemH + 6
+  local mx = clamp(px, 2, W - mw - 2)
+  local my = clamp(py, 2, DESK_H - mh - 2)
+  contextMenu = { x = mx, y = my, w = mw, h = mh, itemH = itemH, items = items }
 end
 
-local function openFolderContextMenu(folder, px, py)
+-- long-press menu for empty space inside a folder window
+local function openFolderSpaceContextMenu(folder, px, py)
   startOpen = false
   gamesOpen = false
   systemOpen = false
   local items = {
-    { label = "Open",   action = function() openFolderWindow(folder) end },
+    { label = "New Folder", action = function() openNewFolderDialog(nil, folder) end },
   }
-  -- the Recycle bin is permanent: no Rename, no Delete
-  if not folder.recycle then
-    items[#items + 1] = { label = "Rename", action = function() openNewFolderDialog(folder) end }
-    items[#items + 1] = { label = "Delete", action = function()
-        if #(folder.members or {}) == 0 then
-          openFolderDeleteConfirm(folder)
-        else
-          setStatus("Folder not empty")
-        end
-      end }
-  end
   local mw = 132
   local itemH = 22
   local mh = #items * itemH + 6
@@ -3048,8 +3142,12 @@ local function handleDesktopTouch(event, t)
       end
       return
     end
-    if holdState and (math.abs(tx - holdState.x) > 12 or math.abs(ty - holdState.y) > 12) then
-      holdState = nil
+    -- a slide moves the hold from "still" to "dragging": the item follows the
+    -- finger, and the still-hold menu never fires for a moved press
+    if holdState and not holdState.moved then
+      if math.abs(tx - holdState.x) > 12 or math.abs(ty - holdState.y) > 12 then
+        holdState.moved = true
+      end
     end
     if dragState then
       local win = dragState.win
@@ -3144,7 +3242,7 @@ local function handleDesktopTouch(event, t)
         end
       elseif dragFld and not iconDrag.moved then
         -- stationary release: context menu (Open / Delete) instead of bare delete
-        openFolderContextMenu(dragFld, dragFld.x, dragFld.y)
+        openItemContextMenu(dragFld, recycleBin.location(dragFld), dragFld.x, dragFld.y)
       end
       iconDrag = nil
       saveConfig()
@@ -3170,16 +3268,24 @@ local function handleDesktopTouch(event, t)
         if hitRect(tx, ty, win.x + 3, win.y + 3, win.w - 42, TITLE_H) then
           dragState = { win = win, offX = tx - win.x, offY = ty - win.y }
         elseif win.isFolder and win.state then
-          -- long-press a member icon inside the folder window to drag it out
+          -- long-press a member icon inside the folder window to drag it out;
+          -- empty space inside the folder is a long-press target too
+          local hitMember
           for _, rr in ipairs(win.state.rects or {}) do
             if rr.id and hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
               local mic = resolveMember(rr.id)
               if mic then
-                holdState = { x = tx, y = ty, startTick = getTime(), target = "member", icon = mic,
+                hitMember = { x = tx, y = ty, startTick = getTime(), target = "member", icon = mic,
                   isFld = string.sub(rr.id, 1, 1) == "@", folder = win.state.folder, fired = false }
               end
               break
             end
+          end
+          if hitMember then
+            holdState = hitMember
+          elseif not win.state.folder.recycle then
+            holdState = { x = tx, y = ty, startTick = getTime(), target = "folderspace",
+              folder = win.state.folder, fired = false }
           end
         end
         return
@@ -3205,9 +3311,15 @@ local function handleDesktopTouch(event, t)
         end
       end
       if hitIcon then
-        holdState = { x = tx, y = ty, startTick = getTime(), target = "icon", icon = hitIcon, fired = false }
+        -- My Radio is excluded from the item menu (it just opens)
+        if hitIcon.id ~= "myradio" then
+          holdState = { x = tx, y = ty, startTick = getTime(), target = "icon", icon = hitIcon, fired = false }
+        end
       elseif hitFolder then
-        holdState = { x = tx, y = ty, startTick = getTime(), target = "folder", folder = hitFolder, fired = false }
+        -- Recycle bin itself: no long-press menu (just opens on tap)
+        if not hitFolder.recycle then
+          holdState = { x = tx, y = ty, startTick = getTime(), target = "folder", folder = hitFolder, fired = false }
+        end
       elseif hitRect(tx, ty, clockRect.x, clockRect.y, clockRect.w, clockRect.h) then
         holdState = { x = tx, y = ty, startTick = getTime(), target = "clock", fired = false }
       elseif ty < DESK_H then
@@ -3447,6 +3559,15 @@ end
 -- LIFECYCLE
 ---------------------------------------------------------------------
 local function init()
+  -- clear transient UI state so a fresh init starts clean
+  contextMenu = nil
+  holdState = nil
+  press = nil
+  startOpen = false
+  windows = {}
+  focusedWin = nil
+  statusMessage = nil
+  statusUntil = 0
   -- loadConfig first: pruneMissing's folder-member filter must see folders
   loadConfig()
   pruneMissing()
@@ -3553,31 +3674,61 @@ local function run(event, touchState)
     end
   end
 
-  -- Long-press timer check (~500 ms = 50 ticks)
+  -- Long-press timer check (~500 ms = 50 ticks). A hold on an item becomes a
+  -- drag only once the finger actually moves; a still hold opens its context
+  -- menu instead (see handleDesktopTouch BREAK). When the press opens a menu
+  -- or drag, holdState is cleared: the TAP that follows the hold is the menu
+  -- interaction, not a leftover gesture to be swallowed.
   if holdState and not holdState.fired and (getTime() - holdState.startTick) >= 50 then
-    holdState.fired = true
-    if holdState.target == "icon" then
-      iconDrag = { icon = holdState.icon, offX = holdState.x - holdState.icon.x, offY = holdState.y - holdState.icon.y,
-        startX = holdState.x, startY = holdState.y, moved = false }
-    elseif holdState.target == "member" then
-      local mic = holdState.icon
-      local mOffX = math.floor(ICON_CELL_W / 2)
-      local mOffY = math.floor(ICON_CELL_H / 2)
-      local drag = { fromFolder = true, parent = holdState.folder, offX = mOffX, offY = mOffY,
-        startX = holdState.x, startY = holdState.y, moved = false, origX = mic.x, origY = mic.y }
-      if holdState.isFld then
-        drag.folder = mic
+    local target = holdState.target
+    local icon = holdState.icon
+    local folder = holdState.folder
+    local moved = holdState.moved
+    local isFld = holdState.isFld
+    local hx = holdState.x
+    local hy = holdState.y
+    holdState = nil
+    -- the gesture is answered; a stale press.tapped would swallow the next
+    -- TAP (the menu interaction) as a repeat of this one
+    press = nil
+    if target == "icon" then
+      if moved then
+        iconDrag = { icon = icon, offX = hx - icon.x, offY = hy - icon.y,
+          startX = hx, startY = hy, moved = true }
       else
-        drag.icon = mic
+        openItemContextMenu(icon, recycleBin.location(icon), hx, hy)
       end
-      iconDrag = drag
-      mic.x = clamp(holdState.x - mOffX, 2, W - ICON_CELL_W)
-      mic.y = clamp(holdState.y - mOffY, 2, DESK_H - ICON_CELL_H)
-    elseif holdState.target == "folder" then
-      iconDrag = { folder = holdState.folder, offX = holdState.x - holdState.folder.x, offY = holdState.y - holdState.folder.y,
-        startX = holdState.x, startY = holdState.y, moved = false }
-    else
-      openContextMenu(holdState.target, holdState.x, holdState.y)
+    elseif target == "member" then
+      if moved then
+        local mic = icon
+        local mOffX = math.floor(ICON_CELL_W / 2)
+        local mOffY = math.floor(ICON_CELL_H / 2)
+        local drag = { fromFolder = true, parent = folder, offX = mOffX, offY = mOffY,
+          startX = hx, startY = hy, moved = true, origX = mic.x, origY = mic.y }
+        if isFld then
+          drag.folder = mic
+        else
+          drag.icon = mic
+        end
+        iconDrag = drag
+        mic.x = clamp(hx - mOffX, 2, W - ICON_CELL_W)
+        mic.y = clamp(hy - mOffY, 2, DESK_H - ICON_CELL_H)
+      else
+        openItemContextMenu(icon, recycleBin.location(icon), hx, hy)
+      end
+    elseif target == "folder" then
+      if moved then
+        iconDrag = { folder = folder, offX = hx - folder.x, offY = hy - folder.y,
+          startX = hx, startY = hy, moved = true }
+      else
+        openItemContextMenu(folder, recycleBin.location(folder), hx, hy)
+      end
+    elseif target == "clock" then
+      openContextMenu("clock", hx, hy)
+    elseif target == "desktop" then
+      openContextMenu("desktop", hx, hy)
+    elseif target == "folderspace" then
+      openFolderSpaceContextMenu(folder, hx, hy)
     end
   end
 
