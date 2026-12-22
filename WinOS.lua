@@ -2709,6 +2709,11 @@ function recycleBin.purge(item)
   for i, id in ipairs(rec.members or {}) do
     if id == ref then table.remove(rec.members, i); break end
   end
+  if item.id and item.isLink then
+    for i, ic in ipairs(DESKTOP_ICONS) do
+      if ic == item then table.remove(DESKTOP_ICONS, i); break end
+    end
+  end
   if not item.id then
     for i, fd in ipairs(DESKTOP_FOLDERS or {}) do
       if fd == item then table.remove(DESKTOP_FOLDERS, i); break end
@@ -2818,6 +2823,14 @@ local function openItemContextMenu(item, loc, px, py)
           setStatus("Recovered " .. (item.label or item.name))
         end },
     }
+    -- a link can be purged for good: it is a removable icon, not a built-in
+    if item.isLink then
+      items[#items + 1] = { label = "Delete", action = function()
+          recycleBin.purge(item)
+          saveConfig()
+          setStatus("Deleted " .. (item.label or item.name))
+        end }
+    end
     -- an empty folder in the Recycle bin can be purged for good
     if not item.id and #(item.members or {}) == 0 then
       items[#items + 1] = { label = "Delete", action = function()
