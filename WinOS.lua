@@ -720,6 +720,8 @@ local openNotepad
 local openSoundsApp
 local showMessageBox
 local openNewFolderDialog
+local openRenameLinkDialog
+local openIconPickerDialog
 
 ---------------------------------------------------------------------
 -- CHILD TOOL RUNNER
@@ -2598,7 +2600,7 @@ local BUILTIN_ACTIONS = {
 links.make = function(id, label, x, y, target)
   return {
     id = id, label = label, x = x, y = y,
-    isLink = true, target = target,
+    isLink = true, target = target, iconId = nil,
     action = function()
       local act = BUILTIN_ACTIONS[target]
       if act then act() else launchToolScript(target, label) end
@@ -2610,7 +2612,7 @@ links.serialize = function()
   local list = {}
   for _, ic in ipairs(DESKTOP_ICONS or {}) do
     if ic.isLink and ic.target and not string.find(ic.target, "[;|=@\r\n]") then
-      list[#list + 1] = ic.id .. "|" .. (ic.label or "") .. "|" .. ic.target
+      list[#list + 1] = ic.id .. "|" .. (ic.label or "") .. "|" .. ic.target .. "|" .. (ic.iconId or "")
     end
   end
   return table.concat(list, ";")
@@ -2619,7 +2621,7 @@ end
 links.restore = function(line)
   if not line or line == "" then return end
   for entry in string.gmatch(line, "([^;]+)") do
-    local id, label, target = string.match(entry, "^([%w_]+)|([^|]*)|(.*)$")
+    local id, label, target, iconId = string.match(entry, "^([%w_]+)|([^|]*)|([^|]*)|?(.*)$")
     if id and not memberById(id) and target ~= ""
        and (string.sub(target, 1, 1) == "/" or BUILTIN_ACTIONS[target])
        and not string.find(target, "[|=@%c]") then
@@ -2627,8 +2629,10 @@ links.restore = function(line)
       label = string.gsub(label, "^%s+", "")
       label = string.gsub(label, "%s+$", "")
       if #label > 20 then label = string.sub(label, 1, 20) end
+      local lnk = links.make(id, label, 2, 2, target)
+      if iconId and iconId ~= "" then lnk.iconId = iconId end
       -- placeholder position: the config line-5 loop overwrites it after restore
-      DESKTOP_ICONS[#DESKTOP_ICONS + 1] = links.make(id, label, 2, 2, target)
+      DESKTOP_ICONS[#DESKTOP_ICONS + 1] = lnk
     end
   end
 end
@@ -2843,7 +2847,7 @@ local function openFolderWindow(folder)
             if st.selected == id then
               drawRectFill(ix, iy, ICON_CELL_W - 2, ICON_CELL_H - 2, C_NAVY)
             end
-            drawIconGraphic(isFld and "folder" or m.id, ix, iy)
+            drawIconGraphic(isFld and "folder" or (m.iconId or m.id), ix, iy)
             local lbl = fitText(isFld and m.name or m.label, ICON_CELL_W)
             drawText(ix + 29, iy + 35, lbl, C_BLACK, SMLSIZE + CENTER)
             drawText(ix + 28, iy + 34, lbl, st.selected == id and C_WHITE or C_BLACK, SMLSIZE + CENTER)
@@ -2880,6 +2884,94 @@ local function openFolderWindow(folder)
   return win
 end
 
+-- Rename a link (shortcut) label via touch keyboard dialog
+openRenameLinkDialog = function(link)
+  local w = math.min(math.floor(W * 0.66), W - 16)
+  local h = math.min(math.floor(DESK_H * 0.9), DESK_H - 16)
+  local initText = link.label or ""
+  local win = openWindow({
+    id = "relinkname",
+    title = "Rename Shortcut",
+    w = w, h = h,
+    x = math.floor((W - w) / 2),
+    y = math.floor((DESK_H - h) / 2),
+    state = { text = initText, cur = #initText + 1, caps = false, rects = { keys = {} } },
+    draw = function(win, cx, cy, cw, ch)
+      local st = win.state
+      st.rects = { keys = {} }
+      local fieldH = 24
+      local labelW = textSize("Name", SMLSIZE) + 8
+      local _, textH = textSize("Name", SMLSIZE)
+      local ty = cy + 1 + math.floor((fieldH - textH) / 2)
+      drawText(cx + 4, ty, "Name", C_BLACK, SMLSIZE)
+      drawBevelBox(cx + 4 + labelW, cy + 1, cw - 8 - labelW, fieldH, false, C_WHITE)
+      drawText(cx + 8 + labelW, ty, st.text .. "|", C_BLACK, SMLSIZE)
+      local kbY = cy + 1 + fieldH + 8
+      local specs = npSpecs(st, {
+        { label = "OK", fn = function()
+            local name = string.gsub(st.text, "[;|=@%c]", "")
+            name = string.gsub(name, "^%s+", "")
+            name = string.gsub(name, "%s+$", "")
+            if #name > 20 then name = string.sub(name, 1, 20) end
+            if name ~= "" then
+              link.label = name
+              saveConfig()
+            end
+            closeWindow(win)
+          end },
+        { label = "Cancel", fn = function() closeWindow(win) end },
+      })
+      npDrawKeys(cx, kbY, cw, ch - (kbY - cy), st, specs)
+    end,
+    onTouch = function(win, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      npTapKeys(win.state, tx, ty)
+    end,
+  })
+end
+
+-- Icon picker: choose from available icon glyphs for a link
+openIconPickerDialog = function(link)
+  local ICON_CHOICES = { "link", "notepad", "calc", "sounds", "calendar", "tools", "myradio", "doom", "doom3d", "folder" }
+  local w = math.min(W - 16, 4 * ICON_CELL_W + 40)
+  local rows = math.ceil(#ICON_CHOICES / 4)
+  local h = math.min(DESK_H - 16, TITLE_H + 12 + rows * ICON_CELL_H + 8)
+  local win = openWindow({
+    id = "pickicon",
+    title = "Pick Icon",
+    w = w, h = h,
+    x = math.floor((W - w) / 2),
+    y = math.floor((DESK_H - h) / 2),
+    state = { rects = {} },
+    draw = function(win, cx, cy, cw, ch)
+      local st = win.state
+      st.rects = {}
+      for i, ico in ipairs(ICON_CHOICES) do
+        local col = (i - 1) % 4
+        local row = math.floor((i - 1) / 4)
+        local ix = cx + 8 + col * ICON_CELL_W
+        local iy = cy + 8 + row * ICON_CELL_H
+        local rx, ry = ix - 14, iy - 2
+        drawIconGraphic(ico, rx, ry)
+        local lbl = fitText(ico, ICON_CELL_W - 4)
+        drawText(ix + 2, iy + 35, lbl, C_BLACK, SMLSIZE + CENTER)
+        st.rects[i] = { x = rx, y = ry, w = ICON_CELL_W - 2, h = ICON_CELL_H - 2, icon = ico }
+      end
+    end,
+    onTouch = function(win, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      for _, r in ipairs(win.state.rects) do
+        if hitRect(tx, ty, r.x, r.y, r.w, r.h) then
+          link.iconId = r.icon
+          saveConfig()
+          closeWindow(win)
+          return
+        end
+      end
+    end,
+  })
+end
+
 -- item = DESKTOP_ICONS entry or DESKTOP_FOLDERS entry; loc = "desktop",
 -- "folder" (a member of some folder), or "recycle" (inside the Recycle bin).
 -- Build and show the long-press menu for one item.
@@ -2909,6 +3001,14 @@ local function openItemContextMenu(item, loc, px, py)
           setStatus("Moved to Recycle")
         end },
     }
+    if item.isLink then
+      items[#items + 1] = { label = "Rename", action = function()
+          openRenameLinkDialog(item)
+        end }
+      items[#items + 1] = { label = "Pick icon", action = function()
+          openIconPickerDialog(item)
+        end }
+    end
   end
   local mw = 132
   local itemH = 22
@@ -3118,7 +3218,7 @@ end
 local function drawDesktopIcons()
   for _, ic in ipairs(DESKTOP_ICONS) do
     if ic.onDesktop ~= false and not (iconDrag and iconDrag.icon == ic) then
-      drawIconGraphic(ic.id, ic.x, ic.y)
+      drawIconGraphic(ic.iconId or ic.id, ic.x, ic.y)
       -- Label with dark shadow for readability on any wallpaper
       local lbl = fitText(ic.label, ICON_CELL_W)
       drawText(ic.x + 29, ic.y + 35, lbl, C_BLACK, SMLSIZE + CENTER)
@@ -4010,7 +4110,7 @@ local function run(event, touchState)
   -- Draw the icon being dragged above all windows (desktop or folder member)
   if iconDrag and iconDrag.icon then
     local dic = iconDrag.icon
-    drawIconGraphic(dic.id, dic.x, dic.y)
+    drawIconGraphic(dic.iconId or dic.id, dic.x, dic.y)
     local dlbl = fitText(dic.label, ICON_CELL_W)
     drawText(dic.x + 29, dic.y + 35, dlbl, C_BLACK, SMLSIZE + CENTER)
     drawText(dic.x + 28, dic.y + 34, dlbl, C_WHITE, SMLSIZE + CENTER)
