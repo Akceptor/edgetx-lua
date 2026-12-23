@@ -1,4 +1,4 @@
--- STICK MASTERS — endless crowd runner for EdgeTX (480x320 color LCD)
+-- BRIDGE — endless crowd runner for EdgeTX (480x320 color LCD)
 -- Structure mirrors TOOLS/Doom3D.lua: 3D camera projection + painter's algorithm.
 --
 -- Controls:
@@ -608,7 +608,7 @@ end
 -- ── Render ────────────────────────────────────────────────────────────────────
 local function renderSplash()
   clipRect(0, 0, W, VIEW_H, C_BLACK)
-  lcd.drawText(HALF_W, math.floor(H * 0.28), "STICK MASTERS",
+  lcd.drawText(HALF_W, math.floor(H * 0.28), "BRIDGE",
     (_G.DBLSIZE or 0) + (_G.CENTER or 0) + CUSTOM_COLOR)
   lcd.drawText(HALF_W, math.floor(H * 0.48), "Endless Crowd Runner",
     (_G.SMLSIZE or 0) + (_G.CENTER or 0) + CUSTOM_COLOR)
