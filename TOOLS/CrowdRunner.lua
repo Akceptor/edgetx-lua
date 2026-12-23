@@ -166,6 +166,18 @@ local rushPressed = false
 local godMode = false
 local sfPrev = false
 
+-- Forward declarations: chunk generator and combat reference each other's
+-- spawners across section boundaries.
+local spawnEnemies, spawnBoss, spawnGatePair
+local rushT = 0
+local rushCd = 0
+local stall = false
+-- Natural spawners can be silenced by the harness for unit-count scenarios.
+local natHordes = true
+local natBosses = true
+local natGates = true
+local rewardSpawned = false
+
 -- ── Crowd ─────────────────────────────────────────────────────────────────────
 local crowdZ = 0
 local dist = 0
@@ -196,11 +208,19 @@ local function removeUnits(n)
     if #crowd == 0 then break end
     crowd[#crowd] = nil
   end
-  if #crowd == 0 and not godMode then dead = true end
+  if #crowd == 0 then
+    if godMode then
+      crowd[1] = { x = crowdX, ph = 0 }
+    else
+      dead = true
+    end
+  end
 end
 
 local function updateCrowd()
-  crowdZ = crowdZ + RUN_SPEED
+  if not stall then
+    crowdZ = crowdZ + RUN_SPEED * (rushT > 0 and 1.8 or 1)
+  end
   dist = crowdZ
   local target = clamp(stickRot * (TRACK_HALF - 1), -(TRACK_HALF - 1), TRACK_HALF - 1)
   crowdX = crowdX + (target - crowdX) * 0.1
@@ -250,7 +270,7 @@ local C_GATE_BAD = lcd.RGB(220, 60, 60)
 local C_GATE_BAD_DK = lcd.RGB(130, 25, 25)
 local C_GATE_POST = lcd.RGB(42, 157, 74)
 
-local function spawnGatePair(z, leftN, rightN)
+spawnGatePair = function(z, leftN, rightN)
   gates[#gates + 1] = {
     z = z, gx = -TRACK_HALF / 2, n = leftN,
     spanLo = -TRACK_HALF, spanHi = 0,
@@ -291,7 +311,11 @@ local function genChunks()
     end
     activeChunks[#activeChunks + 1] = chunk
     if chunk.type == "gate" then
-      spawnGatePairNatural(z + CHUNK_LEN * 0.5, diff)
+      if natGates then spawnGatePairNatural(z + CHUNK_LEN * 0.5, diff) end
+    elseif chunk.type == "horde" then
+      if natHordes then spawnEnemies(math.floor(8 + diff * 6), 10) end
+    elseif chunk.type == "boss" then
+      if natBosses then spawnBoss(z + 10) end
     end
   end
   -- recycle chunks behind the camera
@@ -351,6 +375,137 @@ local function renderGates()
   end
 end
 
+
+-- ── Enemies, combat, boss ─────────────────────────────────────────────────────
+local ENEMY_MAX = 60
+local BULLET_MAX = 40
+local FIRE_RANGE = 25
+local FIRE_RATE = 6
+local RUSH_T = 120
+local RUSH_CD = 420
+local STALL_DIST = 3
+local ENEMY_SPEED = 0.06
+local BOSS_BASE_HP = 40
+
+local enemies = {}
+local bullets = {}
+local fireTick = 0
+local boss = { active = false, hp = 0, z = 0 }
+
+local C_ENEMY_BODY = lcd.RGB(192, 80, 80)
+local C_ENEMY_DARK = lcd.RGB(112, 32, 32)
+local C_BULLET = lcd.RGB(255, 224, 96)
+local C_BOSS_BODY = lcd.RGB(150, 40, 40)
+local C_BOSS_DARK = lcd.RGB(90, 20, 20)
+
+spawnEnemies = function(n, dz)
+  for _ = 1, n do
+    if #enemies >= ENEMY_MAX then break end
+    enemies[#enemies + 1] = {
+      x = (math.random() * 2 - 1) * (TRACK_HALF - 0.5),
+      z = crowdZ + dz + (math.random() * 2 - 1),
+      ph = math.random() * 6.28,
+    }
+  end
+end
+
+spawnBoss = function(z)
+  boss.active = true
+  boss.hp = math.floor(BOSS_BASE_HP * (1 + dist / 1000))
+  boss.z = z
+end
+
+local function killEnemy(i)
+  enemies[i] = enemies[#enemies]
+  enemies[#enemies] = nil
+end
+
+local function updateCombat()
+  if rushT > 0 then rushT = rushT - 1 end
+  if rushCd > 0 then rushCd = rushCd - 1 end
+
+  -- enemies advance toward the crowd
+  for i = #enemies, 1, -1 do
+    local e = enemies[i]
+    e.z = e.z - ENEMY_SPEED
+    e.ph = e.ph + 0.3
+    if e.z < crowdZ - 3 then killEnemy(i) end
+  end
+
+  -- boss: stall the crowd when close
+  if boss.active then
+    if boss.z - crowdZ < STALL_DIST then
+      stall = true
+      boss.z = boss.z - 0.02
+    else
+      stall = false
+    end
+  end
+
+  -- auto-fire on a tick
+  fireTick = fireTick + 1
+  local rate = rushT > 0 and 3 or FIRE_RATE
+  if fireTick >= rate then
+    fireTick = 0
+    -- contact melee: lose 1 unit per contacting enemy, kill 1
+    local contact = 0
+    for i = 1, #enemies do
+      if enemies[i].z - crowdZ <= 1.5 then contact = contact + 1 end
+    end
+    if contact > 0 then removeUnits(contact) end
+
+    local targetZ, targetX, isBoss = nil, nil, false
+    if boss.active and boss.z - crowdZ <= FIRE_RANGE and boss.z > crowdZ then
+      targetZ, targetX, isBoss = boss.z, 0, true
+    else
+      for i = 1, #enemies do
+        local e = enemies[i]
+        local dz = e.z - crowdZ
+        if dz > 0 and dz <= FIRE_RANGE and (targetZ == nil or e.z < targetZ) then
+          targetZ, targetX = e.z, e.x
+        end
+      end
+    end
+    if targetZ and #bullets < BULLET_MAX then
+      local src = #crowd > 0 and crowd[math.random(#crowd)] or { x = crowdX }
+      bullets[#bullets + 1] = { x = src.x, z = crowdZ + 1, boss = isBoss }
+    end
+  end
+
+  -- bullets travel and hit
+  for i = #bullets, 1, -1 do
+    local b = bullets[i]
+    b.z = b.z + 1.2
+    local hit = false
+    if b.boss then
+      if boss.active and b.z >= boss.z then
+        boss.hp = boss.hp - 1
+        hit = true
+      end
+    else
+      for j = 1, #enemies do
+        if enemies[j].z <= b.z then
+          killEnemy(j)
+          hit = true
+          break
+        end
+      end
+    end
+    if hit or b.z > crowdZ + FIRE_RANGE + 5 then
+      bullets[i] = bullets[#bullets]
+      bullets[#bullets] = nil
+    end
+  end
+
+  -- boss dead → reward gate, resume
+  if boss.active and boss.hp <= 0 then
+    boss.active = false
+    stall = false
+    spawnGatePair(boss.z + 2, 8, -3)
+    rewardSpawned = true
+  end
+end
+
 -- ── Input ─────────────────────────────────────────────────────────────────────
 local function readInput(event)
   local lsx = safeGet("ch1")
@@ -367,6 +522,37 @@ local function readInput(event)
   if event then
     local evtEnter = rawget(_G, "EVT_VIRTUAL_ENTER")
     if evtEnter and event == evtEnter then rushPressed = true end
+  end
+end
+
+local function renderEnemies()
+  for i = #enemies, 1, -1 do
+    local e = enemies[i]
+    drawUnit(e.x, e.z, C_ENEMY_BODY, C_ENEMY_DARK, e.ph)
+  end
+  if boss.active then
+    local cz = boss.z - (crowdZ - CAM_DIST)
+    if cz > 0.5 then
+      local sz = projScale(cz) * 0.3
+      local p = projX(0, cz)
+      local y = projY(0, cz)
+      clipRect(p - sz * 1.2, y - sz * 5, sz * 2.4, sz * 3.4, C_BOSS_BODY)
+      clipRect(p - sz * 0.9, y - sz * 6.4, sz * 1.8, sz * 1.4, C_BOSS_DARK)
+      clipRect(p - sz * 1.1, y - sz * 1.6, sz * 0.8, sz * 1.6, C_BOSS_DARK)
+      clipRect(p + sz * 0.3, y - sz * 1.6, sz * 0.8, sz * 1.6, C_BOSS_DARK)
+      -- HP bar
+      local bw = sz * 3
+      clipRect(p - bw / 2, y - sz * 7.4, bw, math.max(2, sz * 0.3), C_BOSS_DARK)
+      clipRect(p - bw / 2, y - sz * 7.4, bw * boss.hp / (BOSS_BASE_HP * 2), math.max(2, sz * 0.3), C_GATE_BAD)
+    end
+  end
+  for i = #bullets, 1, -1 do
+    local b = bullets[i]
+    local cz = b.z - (crowdZ - CAM_DIST)
+    if cz > 0.5 then
+      local s = projScale(cz) * 0.05
+      clipRect(projX(b.x, cz), projY(0.8, cz), math.max(1, s), math.max(1, s), C_BULLET)
+    end
   end
 end
 
@@ -421,6 +607,7 @@ end
 local function renderPlay()
   renderSkyAndTrack()
   renderGates()
+  renderEnemies()
   renderCrowd()
 end
 
@@ -450,6 +637,15 @@ local function init()
   nextBossZ = BOSS_EVERY
   bossCount = 0
   lastChunkZ = 0
+  for i = #enemies, 1, -1 do enemies[i] = nil end
+  for i = #bullets, 1, -1 do bullets[i] = nil end
+  fireTick = 0
+  rushT = 0
+  rushCd = 0
+  stall = false
+  boss.active = false
+  boss.hp = 0
+  rewardSpawned = false
 end
 
 local function run(event)
@@ -474,9 +670,14 @@ local function run(event)
   if dead then
     -- Task 7: game over overlay + SF restart
   else
+    if rushPressed and rushCd == 0 then
+      rushT = RUSH_T
+      rushCd = RUSH_CD
+    end
     updateCrowd()
     genChunks()
     resolveGates()
+    updateCombat()
     renderPlay()
   end
 
@@ -487,10 +688,19 @@ end
 -- Test hook for the host smoke harness; invisible to the radio.
 local _dbg = {
   state = function()
-    return { crowdX = crowdX, count = #crowd, dead = dead, dist = dist, crowdZ = crowdZ }
+    return {
+      crowdX = crowdX, count = #crowd, dead = dead, dist = dist, crowdZ = crowdZ,
+      enemyCount = #enemies, bulletCount = #bullets,
+      bossActive = boss.active, bossHp = boss.hp, stall = stall,
+      rushActive = rushT > 0, rushCd = rushCd,
+      rewardSpawned = rewardSpawned,
+    }
   end,
   add = addUnits,
   remove = removeUnits,
+  spawnEnemy = function(n, dz) spawnEnemies(n, dz) end,
+  spawnBoss = function() spawnBoss(crowdZ + 15) end,
+  setNat = function(hordes, bosses, gatez) natHordes = hordes; natBosses = bosses; natGates = gatez end,
   seed = function(s) math.randomseed(s) end,
   placeGate = function(leftN, rightN) spawnGatePair(crowdZ + 8, leftN, rightN) end,
   info = function()
