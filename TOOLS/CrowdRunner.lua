@@ -28,6 +28,53 @@ local C_GREEN  = lcd.RGB(40, 210, 90)
 local C_RED    = lcd.RGB(220, 40, 40)
 local C_CYAN   = lcd.RGB(50, 220, 255)
 
+-- ── World constants ───────────────────────────────────────────────────────────
+local FOV_X = W * 0.5
+local FOV_Y = VIEW_H * 0.95
+local CAM_H = 2.2
+local CAM_DIST = 6.0
+local TRACK_HALF = 4.0
+local DRAW_DIST = 60.0
+local STRIP_LEN = 1.4
+local STRIP_COUNT = math.floor((DRAW_DIST + CAM_DIST) / STRIP_LEN)
+local FOG_BUCKETS = 16
+
+-- Day sky (ad-matching): 5 bands, top → horizon.
+local SKY_BANDS = {
+  lcd.RGB(26, 58, 92),
+  lcd.RGB(42, 90, 134),
+  lcd.RGB(74, 134, 180),
+  lcd.RGB(122, 180, 216),
+  lcd.RGB(168, 212, 238),
+}
+local C_SEA = lcd.RGB(29, 111, 168)
+local C_DECK_A = lcd.RGB(138, 143, 150)
+local C_DECK_B = lcd.RGB(125, 130, 138)
+local C_RAIL = lcd.RGB(90, 95, 102)
+
+-- Fog shade tables: deck/rail colors lerp toward horizon sky by z bucket.
+local HORIZON_COL = SKY_BANDS[#SKY_BANDS]
+local function lerpCol(a, b, k)
+  local ar, ag, ab = (a >> 16) & 255, (a >> 8) & 255, a & 255
+  local br, bg, bb = (b >> 16) & 255, (b >> 8) & 255, b & 255
+  return lcd.RGB(
+    math.floor(ar + (br - ar) * k),
+    math.floor(ag + (bg - ag) * k),
+    math.floor(ab + (bb - ab) * k))
+end
+local DECK_SHADES, RAIL_SHADES = {}, {}
+for i = 1, FOG_BUCKETS do
+  local k = (i - 1) / (FOG_BUCKETS - 1)
+  DECK_SHADES[i] = { lerpCol(C_DECK_A, HORIZON_COL, k), lerpCol(C_DECK_B, HORIZON_COL, k) }
+  RAIL_SHADES[i] = lerpCol(C_RAIL, HORIZON_COL, k)
+end
+
+local crowdZ = 0
+
+local function projScale(cz) return FOV_X / cz end
+local function projX(wx, cz) return HALF_W + (wx / cz) * FOV_X end
+local function projY(wy, cz) return HORIZON_Y - ((wy - CAM_H) / cz) * FOV_Y end
+
 -- ── Draw helpers (same as Doom3D) ─────────────────────────────────────────────
 local lastCol = -1
 
@@ -159,9 +206,37 @@ local function renderCountdown()
     (_G.DBLSIZE or 0) + (_G.CENTER or 0) + CUSTOM_COLOR)
 end
 
+local function renderSkyAndTrack()
+  -- sky bands
+  local bh = HORIZON_Y / #SKY_BANDS
+  for i, col in ipairs(SKY_BANDS) do
+    clipRect(0, (i - 1) * bh, W, bh + 1, col)
+  end
+  -- sea below horizon
+  clipRect(0, HORIZON_Y, W, VIEW_H - HORIZON_Y, C_SEA)
+
+  -- deck strips far → near (painter's order); strips fully below screen skipped
+  for i = STRIP_COUNT, 1, -1 do
+    local czFar = i * STRIP_LEN + 0.5
+    local czNear = (i - 1) * STRIP_LEN + 0.5
+    local yFar = projY(0, czFar)
+    local yNear = projY(0, czNear)
+    if yFar < VIEW_H then
+      local xL = projX(-TRACK_HALF - 0.4, czNear)
+      local xR = projX(TRACK_HALF + 0.4, czNear)
+      local bucket = math.floor((i / STRIP_COUNT) * (FOG_BUCKETS - 1)) + 1
+      local shades = DECK_SHADES[bucket]
+      clipRect(xL, yFar, xR - xL, yNear - yFar + 1, shades[(i % 2) + 1])
+      -- rails
+      local rw = math.max(2, (xR - xL) * 0.02)
+      clipRect(xL, yFar, rw, yNear - yFar + 1, RAIL_SHADES[bucket])
+      clipRect(xR - rw, yFar, rw, yNear - yFar + 1, RAIL_SHADES[bucket])
+    end
+  end
+end
+
 local function renderPlay()
-  -- placeholder band until Task 3 adds sky/track
-  clipRect(0, 0, W, VIEW_H, C_BLACK)
+  renderSkyAndTrack()
 end
 
 local function renderHUD()
