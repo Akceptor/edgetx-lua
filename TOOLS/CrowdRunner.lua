@@ -69,8 +69,6 @@ for i = 1, FOG_BUCKETS do
   RAIL_SHADES[i] = lerpCol(C_RAIL, HORIZON_COL, k)
 end
 
-local crowdZ = 0
-
 local function projScale(cz) return FOV_X / cz end
 local function projX(wx, cz) return HALF_W + (wx / cz) * FOV_X end
 local function projY(wy, cz) return HORIZON_Y - ((wy - CAM_H) / cz) * FOV_Y end
@@ -168,6 +166,73 @@ local rushPressed = false
 local godMode = false
 local sfPrev = false
 
+-- ── Crowd ─────────────────────────────────────────────────────────────────────
+local crowdZ = 0
+local dist = 0
+local crowdX = 0
+local CROWD_MAX = 120
+local CROWD_START = 10
+local CROWD_COLS = 6
+local RUN_SPEED = 0.12
+local crowd = {}
+
+local C_PLAYER_BODY = lcd.RGB(74, 144, 216)
+local C_PLAYER_DARK = lcd.RGB(42, 90, 144)
+
+local function slotX(i)
+  local x = crowdX + ((i % CROWD_COLS) - (CROWD_COLS - 1) / 2) * 0.9
+  return clamp(x, -TRACK_HALF + 0.3, TRACK_HALF - 0.3)
+end
+
+local function addUnits(n)
+  for _ = 1, n do
+    if #crowd >= CROWD_MAX then break end
+    crowd[#crowd + 1] = { x = slotX(#crowd), ph = math.random() * 6.28 }
+  end
+end
+
+local function removeUnits(n)
+  for _ = 1, n do
+    if #crowd == 0 then break end
+    crowd[#crowd] = nil
+  end
+  if #crowd == 0 and not godMode then dead = true end
+end
+
+local function updateCrowd()
+  crowdZ = crowdZ + RUN_SPEED
+  dist = crowdZ
+  local target = clamp(stickRot * (TRACK_HALF - 1), -(TRACK_HALF - 1), TRACK_HALF - 1)
+  crowdX = crowdX + (target - crowdX) * 0.1
+  for i = 1, #crowd do
+    local u = crowd[i]
+    u.ph = u.ph + 0.25
+    u.x = u.x + (slotX(i) - u.x) * 0.1
+  end
+end
+
+local function drawUnit(wx, wz, col, dark, ph)
+  local cz = wz - (crowdZ - CAM_DIST)
+  if cz < 0.5 then return end
+  local sz = projScale(cz) * 0.09
+  local p = projX(wx, cz)
+  local y = projY(0, cz)
+  local bob = math.sin(ph) * sz * 0.4
+  clipRect(p - sz * 0.9, y - sz * 4.2 + bob, sz * 1.8, sz * 2.6, col)
+  clipRect(p - sz * 0.7, y - sz * 5.4 + bob, sz * 1.4, sz * 1.2, dark)
+  clipRect(p - sz * 0.8, y - sz * 1.6 + bob, sz * 0.6, sz * 1.6, dark)
+  clipRect(p + sz * 0.2, y - sz * 1.6 - bob, sz * 0.6, sz * 1.6, dark)
+end
+
+local function renderCrowd()
+  -- far rows first (painter's order)
+  for i = #crowd, 1, -1 do
+    local u = crowd[i]
+    local row = math.floor((i - 1) / CROWD_COLS)
+    drawUnit(u.x, crowdZ + row * 0.6, C_PLAYER_BODY, C_PLAYER_DARK, u.ph)
+  end
+end
+
 -- ── Input ─────────────────────────────────────────────────────────────────────
 local function readInput(event)
   local lsx = safeGet("ch1")
@@ -237,6 +302,7 @@ end
 
 local function renderPlay()
   renderSkyAndTrack()
+  renderCrowd()
 end
 
 local function renderHUD()
@@ -252,6 +318,11 @@ local function init()
   dead = false
   splashT = 0
   countdownT = 0
+  crowdZ = 0
+  dist = 0
+  crowdX = 0
+  for i = #crowd, 1, -1 do crowd[i] = nil end
+  addUnits(CROWD_START)
 end
 
 local function run(event)
@@ -276,6 +347,7 @@ local function run(event)
   if dead then
     -- Task 7: game over overlay + SF restart
   else
+    updateCrowd()
     renderPlay()
   end
 
@@ -283,4 +355,13 @@ local function run(event)
   return 0
 end
 
-return { init = init, run = run }
+-- Test hook for the host smoke harness; invisible to the radio.
+local _dbg = {
+  state = function()
+    return { crowdX = crowdX, count = #crowd, dead = dead, dist = dist, crowdZ = crowdZ }
+  end,
+  add = addUnits,
+  remove = removeUnits,
+}
+
+return { init = init, run = run, _dbg = _dbg }
