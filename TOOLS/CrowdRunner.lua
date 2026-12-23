@@ -233,6 +233,124 @@ local function renderCrowd()
   end
 end
 
+-- ── Chunks & gates ────────────────────────────────────────────────────────────
+local CHUNK_LEN = 20
+local BOSS_EVERY = 300
+local BOSS_RAMP = 1.5
+local chunkPool = {}
+local activeChunks = {}
+local gates = {}
+local nextBossZ = BOSS_EVERY
+local bossCount = 0
+local lastChunkZ = 0
+
+local C_GATE_GOOD = lcd.RGB(40, 210, 90)
+local C_GATE_GOOD_DK = lcd.RGB(20, 120, 50)
+local C_GATE_BAD = lcd.RGB(220, 60, 60)
+local C_GATE_BAD_DK = lcd.RGB(130, 25, 25)
+local C_GATE_POST = lcd.RGB(42, 157, 74)
+
+local function spawnGatePair(z, leftN, rightN)
+  gates[#gates + 1] = {
+    z = z, gx = -TRACK_HALF / 2, n = leftN,
+    spanLo = -TRACK_HALF, spanHi = 0,
+  }
+  gates[#gates + 1] = {
+    z = z, gx = TRACK_HALF / 2, n = rightN,
+    spanLo = 0, spanHi = TRACK_HALF,
+  }
+end
+
+local function spawnGatePairNatural(z, diff)
+  local hi = 5 + math.floor(diff * 3)
+  local lo = 2 + math.floor(diff * 2)
+  local n = math.random(3, hi)
+  local m = math.random(1, lo)
+  if math.random() < 0.5 then
+    spawnGatePair(z, n, -m)
+  else
+    spawnGatePair(z, -m, n)
+  end
+end
+
+local function genChunks()
+  local diff = 1 + dist / 1000
+  while lastChunkZ < crowdZ + DRAW_DIST + CHUNK_LEN do
+    local z = lastChunkZ
+    lastChunkZ = z + CHUNK_LEN
+    local chunk = chunkPool[#chunkPool] or {}
+    chunkPool[#chunkPool] = nil
+    chunk.z = z
+    if z >= nextBossZ then
+      chunk.type = "boss"
+      bossCount = bossCount + 1
+      nextBossZ = nextBossZ + BOSS_EVERY * BOSS_RAMP
+    else
+      local r = math.random()
+      chunk.type = r < 0.5 and "gate" or (r < 0.8 and "horde" or "breather")
+    end
+    activeChunks[#activeChunks + 1] = chunk
+    if chunk.type == "gate" then
+      spawnGatePairNatural(z + CHUNK_LEN * 0.5, diff)
+    end
+  end
+  -- recycle chunks behind the camera
+  for i = #activeChunks, 1, -1 do
+    if activeChunks[i].z + CHUNK_LEN < crowdZ - CAM_DIST then
+      chunkPool[#chunkPool + 1] = activeChunks[i]
+      table.remove(activeChunks, i)
+    end
+  end
+end
+
+-- Half-open spans [-TRACK_HALF, 0) and [0, TRACK_HALF]: a center at 0 resolves
+-- exactly the right gate, never both.
+local function resolveGates()
+  for i = #gates, 1, -1 do
+    local g = gates[i]
+    if g.z <= crowdZ then
+      if g.spanLo <= crowdX and crowdX < g.spanHi then
+        if g.n > 0 then
+          addUnits(g.n)
+        else
+          removeUnits(-g.n)
+        end
+      end
+      table.remove(gates, i)
+    end
+  end
+end
+
+local function drawGate(g)
+  local cz = g.z - (crowdZ - CAM_DIST)
+  if cz < 0.5 or cz > DRAW_DIST then return end
+  local good = g.n > 0
+  local col = good and C_GATE_GOOD or C_GATE_BAD
+  local dark = good and C_GATE_GOOD_DK or C_GATE_BAD_DK
+  local s = projScale(cz)
+  local xL = projX(g.gx - 1.6, cz)
+  local xR = projX(g.gx + 1.6, cz)
+  local y = projY(0, cz)
+  local hgt = 3.2 * s * 0.09 * 10
+  local postW = math.max(2, 0.24 * s * 0.09 * 10)
+  clipRect(xL - postW / 2, y - hgt, postW, hgt, C_GATE_POST)
+  clipRect(xR - postW / 2, y - hgt, postW, hgt, C_GATE_POST)
+  clipRect(xL, y - hgt, xR - xL, hgt * 0.55, col)
+  clipRect(xL, y - hgt, xR - xL, hgt * 0.08, dark)
+  -- EdgeTX text sizes are flags, not pixel sizes
+  local style = (hgt > 24 and (_G.DBLSIZE or 32) or (_G.MIDSIZE or 16))
+    + (_G.CENTER or 0) + CUSTOM_COLOR
+  lcd.drawText((xL + xR) / 2, y - hgt * 0.5,
+    (good and "+" or "") .. g.n, style)
+end
+
+local function renderGates()
+  -- array is z-ascending (spawn order): far → near
+  for i = 1, #gates do
+    drawGate(gates[i])
+  end
+end
+
 -- ── Input ─────────────────────────────────────────────────────────────────────
 local function readInput(event)
   local lsx = safeGet("ch1")
@@ -302,6 +420,7 @@ end
 
 local function renderPlay()
   renderSkyAndTrack()
+  renderGates()
   renderCrowd()
 end
 
@@ -323,6 +442,14 @@ local function init()
   crowdX = 0
   for i = #crowd, 1, -1 do crowd[i] = nil end
   addUnits(CROWD_START)
+  for i = #activeChunks, 1, -1 do
+    chunkPool[#chunkPool + 1] = activeChunks[i]
+    activeChunks[i] = nil
+  end
+  for i = #gates, 1, -1 do gates[i] = nil end
+  nextBossZ = BOSS_EVERY
+  bossCount = 0
+  lastChunkZ = 0
 end
 
 local function run(event)
@@ -348,6 +475,8 @@ local function run(event)
     -- Task 7: game over overlay + SF restart
   else
     updateCrowd()
+    genChunks()
+    resolveGates()
     renderPlay()
   end
 
@@ -362,6 +491,21 @@ local _dbg = {
   end,
   add = addUnits,
   remove = removeUnits,
+  seed = function(s) math.randomseed(s) end,
+  placeGate = function(leftN, rightN) spawnGatePair(crowdZ + 8, leftN, rightN) end,
+  info = function()
+    return {
+      active = #activeChunks, pool = #chunkPool,
+      bossCount = bossCount, nextBossZ = nextBossZ,
+    }
+  end,
+  gateList = function()
+    local t = {}
+    for _, g in ipairs(gates) do
+      t[#t + 1] = { z = g.z, gx = g.gx, n = g.n }
+    end
+    return t
+  end,
 }
 
 return { init = init, run = run, _dbg = _dbg }
