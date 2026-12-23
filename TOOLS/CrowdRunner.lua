@@ -611,16 +611,37 @@ local function renderPlay()
   renderCrowd()
 end
 
+local best = 0
+
 local function renderHUD()
   hudRect(0, HUD_Y, W, HUD_H, C_HUD_BG)
   hudRect(0, HUD_Y, W, 2, C_HUD_LN)
-  lcd.drawText(12, HUD_Y + 20, "UNITS 0", (_G.SMLSIZE or 0) + CUSTOM_COLOR)
-  lcd.drawText(12, HUD_Y + 40, "DIST 0m", (_G.SMLSIZE or 0) + CUSTOM_COLOR)
+  local style = (_G.SMLSIZE or 0) + CUSTOM_COLOR
+  lcd.drawText(12, HUD_Y + 20, string.format("UNITS %d", #crowd), style)
+  lcd.drawText(12, HUD_Y + 40, string.format("DIST %dm", math.floor(dist)), style)
+  lcd.drawText(W - 12, HUD_Y + 20, string.format("BEST %dm", math.floor(best)),
+    style + (_G.RIGHT or 0))
+  -- rush cooldown bar
+  local bw = 140
+  local bx = HALF_W - bw / 2
+  hudRect(bx, HUD_Y + 34, bw, 10, C_HUD_LN)
+  local frac = rushCd > 0 and (RUSH_CD - rushCd) / RUSH_CD or 1
+  hudRect(bx, HUD_Y + 34, bw * frac, 10, rushT > 0 and C_CYAN or C_GATE_GOOD)
+end
+
+local function renderGameOver()
+  local style = (_G.CENTER or 0) + CUSTOM_COLOR
+  lcd.drawText(HALF_W, math.floor(VIEW_H * 0.33), "RUN OVER",
+    (_G.DBLSIZE or 0) + style)
+  lcd.drawText(HALF_W, math.floor(VIEW_H * 0.50),
+    string.format("DIST %dm  BEST %dm", math.floor(dist), math.floor(best)),
+    (_G.MIDSIZE or 0) + style)
+  lcd.drawText(HALF_W, math.floor(VIEW_H * 0.60), "FLIP SF TO RESTART",
+    (_G.SMLSIZE or 0) + style)
 end
 
 -- ── Main loop ─────────────────────────────────────────────────────────────────
-local function init()
-  inSplash = true
+local function resetGame()
   dead = false
   splashT = 0
   countdownT = 0
@@ -648,6 +669,11 @@ local function init()
   rewardSpawned = false
 end
 
+local function init()
+  inSplash = true
+  resetGame()
+end
+
 local function run(event)
   readInput(event)
 
@@ -668,7 +694,10 @@ local function run(event)
   end
 
   if dead then
-    -- Task 7: game over overlay + SF restart
+    if dist > best then best = dist end
+    if rushPressed then resetGame() end
+    renderPlay()
+    renderGameOver()
   else
     if rushPressed and rushCd == 0 then
       rushT = RUSH_T
