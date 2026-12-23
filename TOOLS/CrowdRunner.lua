@@ -244,13 +244,10 @@ local function drawUnit(wx, wz, col, dark, ph)
   clipRect(p + sz * 0.2, y - sz * 1.6 - bob, sz * 0.6, sz * 1.6, dark)
 end
 
-local function renderCrowd()
-  -- far rows first (painter's order)
-  for i = #crowd, 1, -1 do
-    local u = crowd[i]
-    local row = math.floor((i - 1) / CROWD_COLS)
-    drawUnit(u.x, crowdZ + row * 0.6, C_PLAYER_BODY, C_PLAYER_DARK, u.ph)
-  end
+local function drawCrowdAt(i)
+  local u = crowd[i]
+  local row = math.floor((i - 1) / CROWD_COLS)
+  drawUnit(u.x, crowdZ + row * 0.6, C_PLAYER_BODY, C_PLAYER_DARK, u.ph)
 end
 
 -- ── Chunks & gates ────────────────────────────────────────────────────────────
@@ -313,7 +310,11 @@ local function genChunks()
     if chunk.type == "gate" then
       if natGates then spawnGatePairNatural(z + CHUNK_LEN * 0.5, diff) end
     elseif chunk.type == "horde" then
-      if natHordes then spawnEnemies(math.floor(8 + diff * 6), 10) end
+      -- no hordes in the opening burst (z < 40): a 14-unit horde at the
+      -- start would kill the 10-unit crowd before any gate can help
+      if natHordes and z >= 40 then
+        spawnEnemies(math.floor(8 + diff * 6), z + 10)
+      end
     elseif chunk.type == "boss" then
       if natBosses then spawnBoss(z + 10) end
     end
@@ -368,12 +369,6 @@ local function drawGate(g)
     (good and "+" or "") .. g.n, style)
 end
 
-local function renderGates()
-  -- array is z-ascending (spawn order): far → near
-  for i = 1, #gates do
-    drawGate(gates[i])
-  end
-end
 
 
 -- ── Enemies, combat, boss ─────────────────────────────────────────────────────
@@ -390,6 +385,7 @@ local BOSS_BASE_HP = 40
 local enemies = {}
 local bullets = {}
 local fireTick = 0
+local bossAtkT = 0
 local boss = { active = false, hp = 0, z = 0 }
 
 local C_ENEMY_BODY = lcd.RGB(192, 80, 80)
@@ -398,20 +394,20 @@ local C_BULLET = lcd.RGB(255, 224, 96)
 local C_BOSS_BODY = lcd.RGB(150, 40, 40)
 local C_BOSS_DARK = lcd.RGB(90, 20, 20)
 
-spawnEnemies = function(n, dz)
+spawnEnemies = function(n, z)
   for _ = 1, n do
     if #enemies >= ENEMY_MAX then break end
     enemies[#enemies + 1] = {
       x = (math.random() * 2 - 1) * (TRACK_HALF - 0.5),
-      z = crowdZ + dz + (math.random() * 2 - 1),
+      z = z + (math.random() * 2 - 1),
       ph = math.random() * 6.28,
     }
   end
 end
 
-spawnBoss = function(z)
+spawnBoss = function(z, hp)
   boss.active = true
-  boss.hp = math.floor(BOSS_BASE_HP * (1 + dist / 1000))
+  boss.hp = hp or math.floor(BOSS_BASE_HP * (1 + dist / 1000))
   boss.z = z
 end
 
@@ -432,11 +428,12 @@ local function updateCombat()
     if e.z < crowdZ - 3 then killEnemy(i) end
   end
 
-  -- boss: stall the crowd when close
+  -- boss: stall the crowd when close; clamp so it can never drift behind
+  -- the crowd and become untargetable (soft-lock)
   if boss.active then
     if boss.z - crowdZ < STALL_DIST then
       stall = true
-      boss.z = boss.z - 0.02
+      boss.z = math.max(boss.z - 0.02, crowdZ + 1.0)
     else
       stall = false
     end
@@ -455,7 +452,7 @@ local function updateCombat()
     if contact > 0 then removeUnits(contact) end
 
     local targetZ, targetX, isBoss = nil, nil, false
-    if boss.active and boss.z - crowdZ <= FIRE_RANGE and boss.z > crowdZ then
+    if boss.active and boss.z - crowdZ <= FIRE_RANGE then
       targetZ, targetX, isBoss = boss.z, 0, true
     else
       for i = 1, #enemies do
@@ -464,6 +461,15 @@ local function updateCombat()
         if dz > 0 and dz <= FIRE_RANGE and (targetZ == nil or e.z < targetZ) then
           targetZ, targetX = e.z, e.x
         end
+      end
+    end
+    -- boss attacks on a cadence while stalled (per-tick damage would make
+    -- the fight unwinnable: fire kills 1/6 ticks, contact would outpace it)
+    if stall then
+      bossAtkT = bossAtkT + 1
+      if bossAtkT >= 30 then
+        bossAtkT = 0
+        removeUnits(2)
       end
     end
     if targetZ and #bullets < BULLET_MAX then
@@ -525,33 +531,76 @@ local function readInput(event)
   end
 end
 
-local function renderEnemies()
-  for i = #enemies, 1, -1 do
-    local e = enemies[i]
-    drawUnit(e.x, e.z, C_ENEMY_BODY, C_ENEMY_DARK, e.ph)
+local function drawEnemyAt(i)
+  local e = enemies[i]
+  drawUnit(e.x, e.z, C_ENEMY_BODY, C_ENEMY_DARK, e.ph)
+end
+
+local function drawBulletAt(i)
+  local b = bullets[i]
+  local cz = b.z - (crowdZ - CAM_DIST)
+  if cz > 0.5 then
+    local s = projScale(cz) * 0.05
+    clipRect(projX(b.x, cz), projY(0.8, cz), math.max(1, s), math.max(1, s), C_BULLET)
   end
-  if boss.active then
-    local cz = boss.z - (crowdZ - CAM_DIST)
-    if cz > 0.5 then
-      local sz = projScale(cz) * 0.3
-      local p = projX(0, cz)
-      local y = projY(0, cz)
-      clipRect(p - sz * 1.2, y - sz * 5, sz * 2.4, sz * 3.4, C_BOSS_BODY)
-      clipRect(p - sz * 0.9, y - sz * 6.4, sz * 1.8, sz * 1.4, C_BOSS_DARK)
-      clipRect(p - sz * 1.1, y - sz * 1.6, sz * 0.8, sz * 1.6, C_BOSS_DARK)
-      clipRect(p + sz * 0.3, y - sz * 1.6, sz * 0.8, sz * 1.6, C_BOSS_DARK)
-      -- HP bar
-      local bw = sz * 3
-      clipRect(p - bw / 2, y - sz * 7.4, bw, math.max(2, sz * 0.3), C_BOSS_DARK)
-      clipRect(p - bw / 2, y - sz * 7.4, bw * boss.hp / (BOSS_BASE_HP * 2), math.max(2, sz * 0.3), C_GATE_BAD)
-    end
+end
+
+local function drawBossAt()
+  local cz = boss.z - (crowdZ - CAM_DIST)
+  if cz > 0.5 then
+    local sz = projScale(cz) * 0.3
+    local p = projX(0, cz)
+    local y = projY(0, cz)
+    clipRect(p - sz * 1.2, y - sz * 5, sz * 2.4, sz * 3.4, C_BOSS_BODY)
+    clipRect(p - sz * 0.9, y - sz * 6.4, sz * 1.8, sz * 1.4, C_BOSS_DARK)
+    clipRect(p - sz * 1.1, y - sz * 1.6, sz * 0.8, sz * 1.6, C_BOSS_DARK)
+    clipRect(p + sz * 0.3, y - sz * 1.6, sz * 0.8, sz * 1.6, C_BOSS_DARK)
+    -- HP bar
+    local bw = sz * 3
+    clipRect(p - bw / 2, y - sz * 7.4, bw, math.max(2, sz * 0.3), C_BOSS_DARK)
+    clipRect(p - bw / 2, y - sz * 7.4, bw * boss.hp / (BOSS_BASE_HP * 2), math.max(2, sz * 0.3), C_GATE_BAD)
   end
-  for i = #bullets, 1, -1 do
-    local b = bullets[i]
-    local cz = b.z - (crowdZ - CAM_DIST)
-    if cz > 0.5 then
-      local s = projScale(cz) * 0.05
-      clipRect(projX(b.x, cz), projY(0.8, cz), math.max(1, s), math.max(1, s), C_BULLET)
+end
+
+-- Single reused draw list, z-sorted far → near (plan: painter's algorithm).
+local drawList = {}
+local drawCount = 0
+
+local function addDraw(z, kind, idx)
+  local e = drawList[drawCount + 1]
+  if not e then e = {} end
+  e.z = z
+  e.kind = kind
+  e.idx = idx
+  drawList[drawCount + 1] = e
+  drawCount = drawCount + 1
+end
+
+local function drawZCmp(a, b) return a.z > b.z end
+
+local function renderEntities()
+  drawCount = 0
+  for i = 1, #gates do addDraw(gates[i].z, 1, i) end
+  for i = 1, #enemies do addDraw(enemies[i].z, 2, i) end
+  if boss.active then addDraw(boss.z, 3, 0) end
+  for i = 1, #bullets do addDraw(bullets[i].z, 4, i) end
+  for i = 1, #crowd do
+    addDraw(crowdZ + math.floor((i - 1) / CROWD_COLS) * 0.6, 5, i)
+  end
+  for i = drawCount + 1, #drawList do drawList[i] = nil end
+  table.sort(drawList, drawZCmp)
+  for k = 1, drawCount do
+    local e = drawList[k]
+    if e.kind == 1 then
+      drawGate(gates[e.idx])
+    elseif e.kind == 2 then
+      drawEnemyAt(e.idx)
+    elseif e.kind == 3 then
+      drawBossAt()
+    elseif e.kind == 4 then
+      drawBulletAt(e.idx)
+    else
+      drawCrowdAt(e.idx)
     end
   end
 end
@@ -606,9 +655,7 @@ end
 
 local function renderPlay()
   renderSkyAndTrack()
-  renderGates()
-  renderEnemies()
-  renderCrowd()
+  renderEntities()
 end
 
 local best = 0
@@ -664,6 +711,7 @@ local function resetGame()
   rushT = 0
   rushCd = 0
   stall = false
+  bossAtkT = 0
   boss.active = false
   boss.hp = 0
   rewardSpawned = false
@@ -723,12 +771,17 @@ local _dbg = {
       bossActive = boss.active, bossHp = boss.hp, stall = stall,
       rushActive = rushT > 0, rushCd = rushCd,
       rewardSpawned = rewardSpawned,
+      enemyZs = (function()
+        local t = {}
+        for i = 1, #enemies do t[i] = enemies[i].z end
+        return t
+      end)(),
     }
   end,
   add = addUnits,
   remove = removeUnits,
-  spawnEnemy = function(n, dz) spawnEnemies(n, dz) end,
-  spawnBoss = function() spawnBoss(crowdZ + 15) end,
+  spawnEnemy = function(n, dz) spawnEnemies(n, crowdZ + dz) end,
+  spawnBoss = function(hp) spawnBoss(crowdZ + 15, hp) end,
   setNat = function(hordes, bosses, gatez) natHordes = hordes; natBosses = bosses; natGates = gatez end,
   seed = function(s) math.randomseed(s) end,
   placeGate = function(leftN, rightN) spawnGatePair(crowdZ + 8, leftN, rightN) end,
