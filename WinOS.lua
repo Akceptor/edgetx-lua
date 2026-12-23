@@ -82,6 +82,9 @@ local DESKTOP_ICONS -- desktop icons; positions persisted in config
 -- members: icon ids, or "@"..folderName for a nested folder member
 local DESKTOP_FOLDERS = {} -- { { name, x, y, members = { <icon id> | "@"..folderName } } }; persisted in config line 6
 local RECYCLE_NAME = "Recycle"
+-- link helpers live in one table: the main chunk sits at 194/200 locals
+-- (luac -p enforces the cap), so they are fields, not top-level locals
+local links = {}
 
 -- Page>/< focus-switch events; raw codes measured with TOOLS/EventProbe.lua
 -- on this radio (Page> = 516, Page< = 515). nil = disabled.
@@ -91,6 +94,7 @@ local TELEM_MIN_EVT = 524 -- Telem key: minimize focused window
 local activeChild = nil -- { name, mod } when running external tool
 local statusMessage = nil
 local statusUntil = 0
+local deletedBuiltinIds = {} -- persisted in config line 8; survives restart
 local EVT_NAMES = {
   "EVT_VIRTUAL_NEXT", "EVT_VIRTUAL_PREV", "EVT_VIRTUAL_UP", "EVT_VIRTUAL_DOWN",
   "EVT_VIRTUAL_LEFT", "EVT_VIRTUAL_RIGHT", "EVT_VIRTUAL_INC", "EVT_VIRTUAL_DEC",
@@ -351,7 +355,7 @@ local function saveConfig()
       .. (f.recycle and "|r" or "")
   end
   local cfgStr = string.format(
-    "%s\n%s\n%s\n%d,%d,%d\n%s\n%s\n",
+    "%s\n%s\n%s\n%d,%d,%d\n%s\n%s\n%s\n%s\n",
     wallpaper.mode,
     wallpaper.value,
     uiTheme,
@@ -359,7 +363,9 @@ local function saveConfig()
     clockCfg.showSec and 1 or 0,
     clockCfg.hourOffset or 0,
     table.concat(pos, ";"),
-    table.concat(fold, ";")
+    table.concat(fold, ";"),
+    links.serialize(),
+    table.concat(deletedBuiltinIds, ",")
   )
   writeAll(CFG_PATH, cfgStr)
 end
@@ -410,7 +416,7 @@ local function applyWallpaper(mode, value, skipSave)
 end
 
 local function loadConfig()
-  local data = readAll(CFG_PATH, 512)
+  local data = readAll(CFG_PATH, 2048)
   if data and data ~= "" then
     local lines = {}
     for ln in string.gmatch(data .. "\n", "([^\r\n]*)\r?\n") do
@@ -429,6 +435,22 @@ local function loadConfig()
         clockCfg.showSec = (tonumber(sec) == 1)
         clockCfg.hourOffset = clamp(tonumber(off) or 0, -12, 12)
       end
+    end
+    -- restore links before the line-5 loop so saved positions apply to them
+    if lines[7] then links.restore(lines[7]) end
+    -- restore deleted builtins (line 8) and filter them from the hardcoded list
+    deletedBuiltinIds = {}
+    if lines[8] and lines[8] ~= "" then
+      for id in string.gmatch(lines[8], "([^,]+)") do
+        deletedBuiltinIds[#deletedBuiltinIds + 1] = id
+      end
+      local del = {}
+      for _, did in ipairs(deletedBuiltinIds) do del[did] = true end
+      local filtered = {}
+      for _, ic in ipairs(DESKTOP_ICONS or {}) do
+        if not del[ic.id] then filtered[#filtered + 1] = ic end
+      end
+      DESKTOP_ICONS = filtered
     end
     if lines[5] and lines[5] ~= "" then
       for e in string.gmatch(lines[5], "([^;]+)") do
@@ -698,6 +720,8 @@ local openNotepad
 local openSoundsApp
 local showMessageBox
 local openNewFolderDialog
+local openRenameLinkDialog
+local openIconPickerDialog
 
 ---------------------------------------------------------------------
 -- CHILD TOOL RUNNER
@@ -903,6 +927,9 @@ openMyRadio = function(initialPath)
           local rw = math.max(56, math.min(90, math.floor(cw * 0.18)))
           drawButton(bx, ay, rw, BTN_H, "Run", false, C_GREEN)
           st.rects.actRun = { x = bx, y = ay, w = rw, h = BTN_H }
+          local lw = math.max(92, math.min(140, math.floor(cw * 0.32)))
+          drawButton(bx + rw + 4, ay, lw, BTN_H, "Create link", false, C_NAVY)
+          st.rects.actLink = { x = bx + rw + 4, y = ay, w = lw, h = BTN_H }
         elseif isImageExt(ext) then
           local wdw = math.max(96, math.min(160, math.floor(cw * 0.31)))
           drawButton(bx, ay, wdw, BTN_H, "Set Wallpaper", false, C_NAVY)
@@ -949,6 +976,12 @@ openMyRadio = function(initialPath)
       if r.actRun and hitRect(tx, ty, r.actRun.x, r.actRun.y, r.actRun.w, r.actRun.h) then
         local item = st.entries[st.selected]
         if item then launchToolScript(item.path, item.name) end
+        return
+      end
+
+      if r.actLink and hitRect(tx, ty, r.actLink.x, r.actLink.y, r.actLink.w, r.actLink.h) then
+        local item = st.entries[st.selected]
+        if item then links.create(item) end
         return
       end
 
@@ -2197,12 +2230,36 @@ end
 ---------------------------------------------------------------------
 -- CONTEXT MENU (LONG PRESS)
 ---------------------------------------------------------------------
+local recycleBin -- forward decl: defined below with folder helpers
 local function openContextMenu(target, px, py)
   startOpen = false
   gamesOpen = false
   systemOpen = false
   local items
-  if target == "clock" then
+  if target == "recycle" then
+    local rec = recycleBin.find()
+    local count = rec and #(rec.members or {}) or 0
+    items = {
+      { label = "Clear all (" .. count .. ")", action = function()
+          if count == 0 then setStatus("Recycle already empty"); return end
+          local refs = {}
+          for _, ref in ipairs(rec.members or {}) do refs[#refs + 1] = ref end
+          for _, ref in ipairs(refs) do
+            local found = false
+            for _, ic in ipairs(DESKTOP_ICONS or {}) do
+              if ic.id == ref then recycleBin.purge(ic); found = true; break end
+            end
+            if not found then
+              for _, fd in ipairs(DESKTOP_FOLDERS or {}) do
+                if ("@" .. fd.name) == ref then recycleBin.purge(fd); found = true; break end
+              end
+            end
+          end
+          saveConfig()
+          setStatus("Recycle cleared")
+        end },
+    }
+  elseif target == "clock" then
     items = {
       { label = clockCfg.use24h and "> 24-Hour" or "  24-Hour",
         action = function() clockCfg.use24h = true;  saveConfig(); setStatus("Clock: 24-hour format") end },
@@ -2405,7 +2462,9 @@ local function uniqueFolderName(base, exclude)
   end
 end
 
-local function findFreeSlot()
+-- noFallback: return nil instead of the overlapping fallback coordinate
+-- (callers that must not stack items on a full desktop pass true)
+local function findFreeSlot(noFallback)
   local function occupied(x, y)
     for _, ic in ipairs(DESKTOP_ICONS) do
       if ic.onDesktop ~= false and math.abs(ic.x - x) < ICON_CELL_W and math.abs(ic.y - y) < ICON_CELL_H then
@@ -2427,6 +2486,7 @@ local function findFreeSlot()
       if not occupied(x, y) then return x, y end
     end
   end
+  if noFallback then return nil end
   local n = #DESKTOP_FOLDERS * 6
   return 2 + n % 40, 2 + n % 40
 end
@@ -2526,6 +2586,100 @@ local function resolveMember(id)
   return memberById(id)
 end
 
+-- Desktop shortcut ("link") helpers, fields on the one `links` table:
+-- make(), serialize(), restore()
+local BUILTIN_ACTIONS = {
+  notepad = function() openNotepad() end,
+  calc = function() openCalcApp() end,
+  sounds = function() openSoundsApp() end,
+  calendar = function() openCalendarApp() end,
+  myradio = function() openMyRadio("/") end,
+  tools = function() openToolsRunner() end,
+  doom = function() openDoomApp() end,
+  doom3d = function() openDoom3DApp() end,
+  keys = function() openKeysApp() end,
+  led = function() launchFirstAvailable({ "/SCRIPTS/TOOLS/LED Helper.lua" }, "LED Helper.lua") end,
+}
+
+links.make = function(id, label, x, y, target)
+  return {
+    id = id, label = label, x = x, y = y,
+    isLink = true, target = target, iconId = nil,
+    action = function()
+      local act = BUILTIN_ACTIONS[target]
+      if act then act() else launchToolScript(target, label) end
+    end,
+  }
+end
+
+links.serialize = function()
+  local list = {}
+  for _, ic in ipairs(DESKTOP_ICONS or {}) do
+    if ic.isLink and ic.target and not string.find(ic.target, "[;|=@\r\n]") then
+      list[#list + 1] = ic.id .. "|" .. (ic.label or "") .. "|" .. ic.target .. "|" .. (ic.iconId or "")
+    end
+  end
+  return table.concat(list, ";")
+end
+
+links.restore = function(line)
+  if not line or line == "" then return end
+  for entry in string.gmatch(line, "([^;]+)") do
+    local id, label, target, iconId = string.match(entry, "^([%w_]+)|([^|]*)|([^|]*)|?(.*)$")
+    if id and not memberById(id) and target ~= ""
+       and (string.sub(target, 1, 1) == "/" or BUILTIN_ACTIONS[target])
+       and not string.find(target, "[|=@%c]") then
+      label = string.gsub(label or "", "[;|=@%c]", "")
+      label = string.gsub(label, "^%s+", "")
+      label = string.gsub(label, "%s+$", "")
+      if #label > 20 then label = string.sub(label, 1, 20) end
+      local lnk = links.make(id, label, 2, 2, target)
+      if iconId and iconId ~= "" then lnk.iconId = iconId end
+      -- placeholder position: the config line-5 loop overwrites it after restore
+      DESKTOP_ICONS[#DESKTOP_ICONS + 1] = lnk
+    end
+  end
+end
+
+links.labelFor = function(name)
+  local base = tostring(name or "")
+  if string.lower(string.sub(base, -4)) == ".lua" then base = string.sub(base, 1, #base - 4) end
+  base = string.gsub(base, "[;|=@%c]", "")
+  base = string.gsub(base, "^%s+", "")
+  base = string.gsub(base, "%s+$", "")
+  base = string.gsub(base, "%s*>%s*$", "")
+  if base == "" then base = "Shortcut" end
+  if #base > 14 then base = string.sub(base, 1, 14) end
+  local function taken(label)
+    for _, ic in ipairs(DESKTOP_ICONS or {}) do
+      if ic.isLink and ic.label == label then return true end
+    end
+    return false
+  end
+  if not taken(base) then return base end
+  for n = 2, 99 do
+    local cand = base .. " (" .. n .. ")"
+    if #cand <= 20 and not taken(cand) then return cand end
+  end
+  return base .. " (99)"
+end
+
+links.create = function(item)
+  local x, y = findFreeSlot(true)
+  if not x then
+    setStatus("Desktop full")
+    return
+  end
+  local n = 1
+  while memberById("link" .. n) do n = n + 1 end
+  DESKTOP_ICONS[#DESKTOP_ICONS + 1] = links.make("link" .. n, links.labelFor(item.name), x, y, item.path)
+  saveConfig()
+  -- mirrors the serialize() guard: a target with cfg delimiters works in-session
+  -- but is dropped on save, so say so at creation time instead of lying
+  local savable = item.path and not string.find(item.path, "[;|=@\r\n]")
+  setStatus(savable and "Link created" or "Link created (not saved)")
+end
+
 -- the folder that holds f as a member, or nil
 local function parentFolderOf(f)
   local ref = "@" .. f.name
@@ -2565,7 +2719,7 @@ end
 
 -- Recycle-bin operations, gathered in one table to stay under the 200-local
 -- cap: find(), moveTo(), recover(), purge(), location()
-local recycleBin = {}
+recycleBin = {} -- populates the forward-declared local at line 2233
 function recycleBin.find()
   for _, f in ipairs(DESKTOP_FOLDERS or {}) do
     if f.recycle then return f end
@@ -2618,15 +2772,28 @@ function recycleBin.recover(item)
   if slotOccupied(item.x, item.y, item) then item.x, item.y = findFreeSlot() end
   return true
 end
--- permanently delete an item inside the Recycle bin. Only an empty folder
--- is allowed: it has no members to orphan.
+-- permanently delete an item inside the Recycle bin.
 function recycleBin.purge(item)
   local rec = recycleBin.find()
   if not rec then return false end
-  if not item.id and #(item.members or {}) > 0 then return false end
   local ref = item.id and item.id or ("@" .. item.name)
   for i, id in ipairs(rec.members or {}) do
     if id == ref then table.remove(rec.members, i); break end
+  end
+  if item.id then
+    for i, ic in ipairs(DESKTOP_ICONS) do
+      if ic == item then table.remove(DESKTOP_ICONS, i); break end
+    end
+    -- persist built-in deletions so they survive restart
+    if not item.isLink then
+      local found = false
+      for _, did in ipairs(deletedBuiltinIds) do
+        if did == item.id then found = true; break end
+      end
+      if not found then
+        deletedBuiltinIds[#deletedBuiltinIds + 1] = item.id
+      end
+    end
   end
   if not item.id then
     for i, fd in ipairs(DESKTOP_FOLDERS or {}) do
@@ -2684,7 +2851,7 @@ local function openFolderWindow(folder)
             if st.selected == id then
               drawRectFill(ix, iy, ICON_CELL_W - 2, ICON_CELL_H - 2, C_NAVY)
             end
-            drawIconGraphic(isFld and "folder" or m.id, ix, iy)
+            drawIconGraphic(isFld and "folder" or (m.iconId or m.id), ix, iy)
             local lbl = fitText(isFld and m.name or m.label, ICON_CELL_W)
             drawText(ix + 29, iy + 35, lbl, C_BLACK, SMLSIZE + CENTER)
             drawText(ix + 28, iy + 34, lbl, st.selected == id and C_WHITE or C_BLACK, SMLSIZE + CENTER)
@@ -2721,6 +2888,141 @@ local function openFolderWindow(folder)
   return win
 end
 
+-- Rename a link (shortcut) label via touch keyboard dialog
+openRenameLinkDialog = function(link)
+  local w = math.min(math.floor(W * 0.66), W - 16)
+  local h = math.min(math.floor(DESK_H * 0.9), DESK_H - 16)
+  local initText = link.label or ""
+  local win = openWindow({
+    id = "relinkname",
+    title = "Rename Shortcut",
+    w = w, h = h,
+    x = math.floor((W - w) / 2),
+    y = math.floor((DESK_H - h) / 2),
+    state = { text = initText, cur = #initText + 1, caps = false, rects = { keys = {} } },
+    draw = function(win, cx, cy, cw, ch)
+      local st = win.state
+      st.rects = { keys = {} }
+      local fieldH = 24
+      local labelW = textSize("Name", SMLSIZE) + 8
+      local _, textH = textSize("Name", SMLSIZE)
+      local ty = cy + 1 + math.floor((fieldH - textH) / 2)
+      drawText(cx + 4, ty, "Name", C_BLACK, SMLSIZE)
+      drawBevelBox(cx + 4 + labelW, cy + 1, cw - 8 - labelW, fieldH, false, C_WHITE)
+      drawText(cx + 8 + labelW, ty, st.text .. "|", C_BLACK, SMLSIZE)
+      local kbY = cy + 1 + fieldH + 8
+      local specs = npSpecs(st, {
+        { label = "OK", fn = function()
+            local name = string.gsub(st.text, "[;|=@%c]", "")
+            name = string.gsub(name, "^%s+", "")
+            name = string.gsub(name, "%s+$", "")
+            if #name > 20 then name = string.sub(name, 1, 20) end
+            if name ~= "" then
+              link.label = name
+              saveConfig()
+            end
+            closeWindow(win)
+          end },
+        { label = "Cancel", fn = function() closeWindow(win) end },
+      })
+      npDrawKeys(cx, kbY, cw, ch - (kbY - cy), st, specs)
+    end,
+    onTouch = function(win, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      npTapKeys(win.state, tx, ty)
+    end,
+  })
+end
+
+-- Icon picker: 4x4 grid container (folder-style), side scroll, roller-click accepts
+openIconPickerDialog = function(link)
+  local ICON_CHOICES = { "link", "notepad", "calc", "sounds", "calendar", "tools", "myradio", "doom", "doom3d", "folder", "star", "warning", "info", "clock", "disk", "music", "gamepad", "globe", "wrench", "heart", "carred", "cargreen", "airplane", "radiotower" }
+  local scrollW = 18
+  local cols = 4
+  local visRows = 4
+  local perPage = cols * visRows
+  local w = math.min(W - 8, cols * ICON_CELL_W + scrollW + 24)
+  local h = math.min(DESK_H - 8, TITLE_H + 7 + visRows * ICON_CELL_H + 8)
+  local win = openWindow({
+    id = "pickicon",
+    title = "Pick Icon",
+    w = w, h = h,
+    x = math.floor((W - w) / 2),
+    y = math.floor((DESK_H - h) / 2),
+    state = { scroll = 0, selected = nil, rects = {} },
+    draw = function(win, cx, cy, cw, ch)
+      local st = win.state
+      st.rects = {}
+      local maxScroll = math.max(0, #ICON_CHOICES - perPage)
+      st.scroll = clamp(st.scroll, 0, maxScroll)
+      for i = st.scroll + 1, math.min(#ICON_CHOICES, st.scroll + perPage) do
+        local vi = i - st.scroll
+        local col = (vi - 1) % cols
+        local row = math.floor((vi - 1) / cols)
+        local ix = cx + 4 + col * ICON_CELL_W
+        local iy = cy + 4 + row * ICON_CELL_H
+        if st.selected == i then
+          drawRectFill(ix, iy, ICON_CELL_W - 2, ICON_CELL_H - 2, C_NAVY)
+        end
+        drawIconGraphic(ICON_CHOICES[i], ix, iy)
+        local lbl = fitText(ICON_CHOICES[i], ICON_CELL_W)
+        drawText(ix + 29, iy + 35, lbl, C_BLACK, SMLSIZE + CENTER)
+        drawText(ix + 28, iy + 34, lbl, st.selected == i and C_WHITE or C_BLACK, SMLSIZE + CENTER)
+        st.rects[#st.rects + 1] = { x = ix, y = iy, w = ICON_CELL_W - 2, h = ICON_CELL_H - 2, icon = ICON_CHOICES[i], idx = i }
+      end
+      -- side scroll bar with thumb
+      local sx = cx + cw - scrollW - 2
+      local sy = cy + 4
+      local sh = ch - 8
+      drawBevelBox(sx, sy, scrollW, sh, false, C_SHADOW)
+      local btnH = 16
+      drawButton(sx, sy, scrollW, btnH, "^", false, C_BLACK)
+      drawButton(sx, sy + sh - btnH, scrollW, btnH, "v", false, C_BLACK)
+      -- thumb reflects position in list
+      local trackY = sy + btnH + 2
+      local trackH = sh - btnH * 2 - 4
+      local totalPages = math.max(1, math.ceil(#ICON_CHOICES / perPage))
+      local thumbH = math.max(8, math.floor(trackH / totalPages))
+      local thumbY = trackY + math.floor((trackH - thumbH) * st.scroll / math.max(1, #ICON_CHOICES - perPage))
+      drawRectFill(sx + 4, thumbY, scrollW - 8, thumbH, C_LIGHT)
+      drawRectOutline(sx + 4, thumbY, scrollW - 8, thumbH, C_DARK)
+      st.rects[#st.rects + 1] = { scrollUp = true, x = sx, y = sy, w = scrollW, h = btnH }
+      st.rects[#st.rects + 1] = { scrollDn = true, x = sx, y = sy + sh - btnH, w = scrollW, h = btnH }
+    end,
+    onTouch = function(win, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      local st = win.state
+      for _, rr in ipairs(st.rects) do
+        if hitRect(tx, ty, rr.x, rr.y, rr.w, rr.h) then
+          if rr.scrollUp then
+            st.scroll = math.max(0, st.scroll - perPage)
+          elseif rr.scrollDn then
+            st.scroll = st.scroll + perPage
+          elseif rr.icon then
+            st.selected = rr.idx
+          end
+          return
+        end
+      end
+    end,
+    onEvent = function(win, event)
+      local st = win.state
+      if EVT_VIRTUAL_NEXT and event == EVT_VIRTUAL_NEXT then
+        st.selected = st.selected and math.min(#ICON_CHOICES, st.selected + 1) or 1
+        if st.selected > st.scroll + perPage then st.scroll = st.selected - perPage end
+      elseif EVT_VIRTUAL_PREV and event == EVT_VIRTUAL_PREV then
+        st.selected = st.selected and math.max(1, st.selected - 1) or 1
+        if st.selected - 1 < st.scroll then st.scroll = math.max(0, st.selected - 1) end
+      elseif EVT_VIRTUAL_ENTER and event == EVT_VIRTUAL_ENTER and st.selected then
+        link.iconId = ICON_CHOICES[st.selected]
+        saveConfig()
+        closeWindow(win)
+      end
+    end,
+  })
+  win.isFolder = true
+end
+
 -- item = DESKTOP_ICONS entry or DESKTOP_FOLDERS entry; loc = "desktop",
 -- "folder" (a member of some folder), or "recycle" (inside the Recycle bin).
 -- Build and show the long-press menu for one item.
@@ -2736,23 +3038,27 @@ local function openItemContextMenu(item, loc, px, py)
           saveConfig()
           setStatus("Recovered " .. (item.label or item.name))
         end },
-    }
-    -- an empty folder in the Recycle bin can be purged for good
-    if not item.id and #(item.members or {}) == 0 then
-      items[#items + 1] = { label = "Delete", action = function()
+      { label = "Delete", action = function()
           recycleBin.purge(item)
           saveConfig()
           setStatus("Deleted " .. (item.label or item.name))
-        end }
-    end
-  else
-    items = {
-      { label = "Delete", action = function()
-          recycleBin.moveTo(item)
-          saveConfig()
-          setStatus("Moved to Recycle")
         end },
     }
+  else
+    items = {}
+    if item.isLink then
+      items[#items + 1] = { label = "Pick icon", action = function()
+          openIconPickerDialog(item)
+        end }
+      items[#items + 1] = { label = "Rename", action = function()
+          openRenameLinkDialog(item)
+        end }
+    end
+    items[#items + 1] = { label = "Delete", action = function()
+        recycleBin.moveTo(item)
+        saveConfig()
+        setStatus("Moved to Recycle")
+      end }
   end
   local mw = 132
   local itemH = 22
@@ -2771,6 +3077,24 @@ local function openFolderSpaceContextMenu(folder, px, py)
     { label = "New Folder", action = function() openNewFolderDialog(nil, folder) end },
   }
   local mw = 132
+  local itemH = 22
+  local mh = #items * itemH + 6
+  local mx = clamp(px, 2, W - mw - 2)
+  local my = clamp(py, 2, DESK_H - mh - 2)
+  contextMenu = { x = mx, y = my, w = mw, h = mh, itemH = itemH, items = items }
+end
+
+-- long-press menu for a start menu item: "Create shortcut"
+local function openStartItemContextMenu(startItem, px, py)
+  startOpen = false
+  gamesOpen = false
+  systemOpen = false
+  local items = {
+    { label = "Create shortcut", action = function()
+        links.create({ name = startItem.label, path = startItem.icon })
+      end },
+  }
+  local mw = 148
   local itemH = 22
   local mh = #items * itemH + 6
   local mx = clamp(px, 2, W - mw - 2)
@@ -2849,6 +3173,117 @@ drawIconGraphic = function(id, x, y)
     drawRectFill(ix + 9, iy + 8, 2, 11, C_DARK)
     drawRectFill(ix + 13, iy + 8, 2, 11, C_DARK)
     drawRectFill(ix + 17, iy + 8, 2, 11, C_DARK)
+  elseif string.sub(id, 1, 4) == "link" then
+    -- Win-style shortcut: sheet + text lines + corner arrow badge
+    drawRectFill(ix + 2, iy + 1, 18, 24, C_WHITE)
+    drawRectOutline(ix + 2, iy + 1, 18, 24, C_BLACK)
+    drawHLine(ix + 5, iy + 6, 12, C_SHADOW)
+    drawHLine(ix + 5, iy + 10, 12, C_SHADOW)
+    drawHLine(ix + 5, iy + 14, 8, C_SHADOW)
+    drawRectFill(ix, iy + 17, 11, 11, C_BLUE)
+    drawRectOutline(ix, iy + 17, 11, 11, C_BLACK)
+    drawRectFill(ix + 3, iy + 24, 2, 2, C_WHITE)
+    drawRectFill(ix + 5, iy + 22, 2, 2, C_WHITE)
+    drawRectFill(ix + 7, iy + 20, 2, 2, C_WHITE)
+    drawRectFill(ix + 6, iy + 18, 5, 2, C_WHITE)
+    drawRectFill(ix + 9, iy + 18, 2, 5, C_WHITE)
+  elseif id == "star" then
+    -- five-point star
+    drawRectFill(ix + 11, iy + 2, 6, 6, C_YELLOW)
+    drawRectFill(ix + 7, iy + 8, 14, 6, C_YELLOW)
+    drawRectFill(ix + 9, iy + 14, 4, 8, C_YELLOW)
+    drawRectFill(ix + 15, iy + 14, 4, 8, C_YELLOW)
+  elseif id == "warning" then
+    -- triangle with exclamation
+    drawRectFill(ix + 10, iy + 2, 8, 6, C_YELLOW)
+    drawRectFill(ix + 6, iy + 8, 16, 6, C_YELLOW)
+    drawRectFill(ix + 2, iy + 14, 24, 10, C_YELLOW)
+    drawRectFill(ix + 12, iy + 6, 4, 10, C_BLACK)
+    drawRectFill(ix + 12, iy + 18, 4, 4, C_BLACK)
+  elseif id == "info" then
+    -- circle with i
+    drawRectFill(ix + 6, iy + 2, 16, 24, C_BLUE)
+    drawRectFill(ix + 13, iy + 6, 4, 4, C_WHITE)
+    drawRectFill(ix + 13, iy + 12, 4, 10, C_WHITE)
+  elseif id == "clock" then
+    -- clock face with hands
+    drawRectFill(ix + 4, iy + 2, 20, 24, C_FACE)
+    drawRectOutline(ix + 4, iy + 2, 20, 24, C_BLACK)
+    drawRectFill(ix + 13, iy + 6, 2, 10, C_BLACK)
+    drawRectFill(ix + 13, iy + 14, 6, 2, C_BLACK)
+  elseif id == "disk" then
+    -- floppy disk
+    drawRectFill(ix + 3, iy + 2, 22, 24, C_DARK)
+    drawRectOutline(ix + 3, iy + 2, 22, 24, C_BLACK)
+    drawRectFill(ix + 8, iy + 2, 12, 8, C_LIGHT)
+    drawRectFill(ix + 16, iy + 3, 3, 6, C_SHADOW)
+    drawRectFill(ix + 7, iy + 14, 14, 10, C_FACE)
+  elseif id == "music" then
+    -- music note
+    drawRectFill(ix + 14, iy + 2, 3, 18, C_BLACK)
+    drawRectFill(ix + 17, iy + 2, 6, 3, C_BLACK)
+    drawRectFill(ix + 8, iy + 16, 8, 8, C_BLACK)
+  elseif id == "gamepad" then
+    -- game controller
+    drawRectFill(ix + 4, iy + 8, 20, 12, C_FACE)
+    drawRectOutline(ix + 4, iy + 8, 20, 12, C_BLACK)
+    drawRectFill(ix + 7, iy + 11, 6, 6, C_DARK)
+    drawRectFill(ix + 16, iy + 11, 4, 3, C_GREEN)
+    drawRectFill(ix + 16, iy + 15, 4, 3, C_RED)
+  elseif id == "globe" then
+    -- globe / internet
+    drawRectFill(ix + 4, iy + 2, 20, 24, C_BLUE)
+    drawRectOutline(ix + 4, iy + 2, 20, 24, C_BLACK)
+    drawHLine(ix + 6, iy + 10, 16, C_LIGHT)
+    drawHLine(ix + 6, iy + 18, 16, C_LIGHT)
+    drawRectFill(ix + 13, iy + 2, 2, 24, C_LIGHT)
+  elseif id == "wrench" then
+    -- wrench / settings
+    drawRectFill(ix + 6, iy + 4, 4, 18, C_DARK)
+    drawRectFill(ix + 4, iy + 2, 8, 6, C_DARK)
+    drawRectFill(ix + 14, iy + 16, 4, 8, C_DARK)
+    drawRectFill(ix + 12, iy + 20, 8, 6, C_DARK)
+  elseif id == "heart" then
+    -- heart
+    drawRectFill(ix + 5, iy + 4, 8, 8, C_RED)
+    drawRectFill(ix + 15, iy + 4, 8, 8, C_RED)
+    drawRectFill(ix + 5, iy + 10, 18, 6, C_RED)
+    drawRectFill(ix + 7, iy + 14, 14, 6, C_RED)
+    drawRectFill(ix + 9, iy + 18, 10, 4, C_RED)
+    drawRectFill(ix + 11, iy + 20, 6, 4, C_RED)
+  elseif id == "carred" then
+    -- red car: body + wheels
+    drawRectFill(ix + 3, iy + 10, 22, 8, C_RED)
+    drawRectOutline(ix + 3, iy + 10, 22, 8, C_BLACK)
+    drawRectFill(ix + 7, iy + 6, 14, 6, C_RED)
+    drawRectOutline(ix + 7, iy + 6, 14, 6, C_BLACK)
+    drawRectFill(ix + 5, iy + 18, 5, 4, C_DARK)
+    drawRectFill(ix + 18, iy + 18, 5, 4, C_DARK)
+  elseif id == "cargreen" then
+    -- green car: body + wheels
+    drawRectFill(ix + 3, iy + 10, 22, 8, C_GREEN)
+    drawRectOutline(ix + 3, iy + 10, 22, 8, C_BLACK)
+    drawRectFill(ix + 7, iy + 6, 14, 6, C_GREEN)
+    drawRectOutline(ix + 7, iy + 6, 14, 6, C_BLACK)
+    drawRectFill(ix + 5, iy + 18, 5, 4, C_DARK)
+    drawRectFill(ix + 18, iy + 18, 5, 4, C_DARK)
+  elseif id == "airplane" then
+    -- airplane: fuselage + wings + tail
+    drawRectFill(ix + 12, iy + 2, 4, 22, C_FACE)
+    drawRectOutline(ix + 12, iy + 2, 4, 22, C_BLACK)
+    drawRectFill(ix + 4, iy + 10, 20, 4, C_FACE)
+    drawRectOutline(ix + 4, iy + 10, 20, 4, C_BLACK)
+    drawRectFill(ix + 9, iy + 20, 10, 4, C_FACE)
+    drawRectOutline(ix + 9, iy + 20, 10, 4, C_BLACK)
+    drawRectFill(ix + 13, iy, 2, 4, C_RED)
+  elseif id == "radiotower" then
+    -- radio tower: mast + waves
+    drawRectFill(ix + 13, iy + 2, 2, 22, C_DARK)
+    drawRectFill(ix + 10, iy + 22, 8, 4, C_DARK)
+    drawHLine(ix + 6, iy + 6, 4, C_SHADOW)
+    drawHLine(ix + 18, iy + 6, 4, C_SHADOW)
+    drawHLine(ix + 4, iy + 12, 6, C_SHADOW)
+    drawHLine(ix + 18, iy + 12, 6, C_SHADOW)
   end
 end
 
@@ -2930,10 +3365,11 @@ end
 local function drawDesktopIcons()
   for _, ic in ipairs(DESKTOP_ICONS) do
     if ic.onDesktop ~= false and not (iconDrag and iconDrag.icon == ic) then
-      drawIconGraphic(ic.id, ic.x, ic.y)
+      drawIconGraphic(ic.iconId or ic.id, ic.x, ic.y)
       -- Label with dark shadow for readability on any wallpaper
-      drawText(ic.x + 29, ic.y + 35, ic.label, C_BLACK, SMLSIZE + CENTER)
-      drawText(ic.x + 28, ic.y + 34, ic.label, C_WHITE, SMLSIZE + CENTER)
+      local lbl = fitText(ic.label, ICON_CELL_W)
+      drawText(ic.x + 29, ic.y + 35, lbl, C_BLACK, SMLSIZE + CENTER)
+      drawText(ic.x + 28, ic.y + 34, lbl, C_WHITE, SMLSIZE + CENTER)
     end
   end
   for _, f in ipairs(DESKTOP_FOLDERS or {}) do
@@ -3022,7 +3458,7 @@ local function drawStartMenu()
     local col = isHi and C_WHITE or C_BLACK
     drawMenuIcon(item.icon, mx + 22, iy + 4)
     drawText(mx + 40, iy + 4, item.label, col, SMLSIZE)
-    startMenuRects.items[i] = { x = ix, y = iy, w = iw, h = itemH, action = item.action, submenu = item.submenu }
+    startMenuRects.items[i] = { x = ix, y = iy, w = iw, h = itemH, action = item.action, submenu = item.submenu, icon = item.icon, label = item.label }
   end
 
   if gamesOpen then
@@ -3036,7 +3472,7 @@ local function drawStartMenu()
       local iy = gy + 4 + (i - 1) * itemH
       drawMenuIcon(gi.icon, gx + 4, iy + 4)
       drawText(gx + 22, iy + 4, gi.label, C_BLACK, SMLSIZE)
-      gamesMenuRects.items[i] = { x = gx + 3, y = iy, w = gW - 6, h = itemH, action = gi.action }
+      gamesMenuRects.items[i] = { x = gx + 3, y = iy, w = gW - 6, h = itemH, action = gi.action, icon = gi.icon, label = gi.label }
     end
   else
     gamesMenuRects = {}
@@ -3053,7 +3489,7 @@ local function drawStartMenu()
       local iy = sy + 4 + (i - 1) * itemH
       drawMenuIcon(si.icon, sx + 4, iy + 4)
       drawText(sx + 22, iy + 4, si.label, C_BLACK, SMLSIZE)
-      systemMenuRects.items[i] = { x = sx + 3, y = iy, w = sW - 6, h = itemH, action = si.action }
+      systemMenuRects.items[i] = { x = sx + 3, y = iy, w = sW - 6, h = itemH, action = si.action, icon = si.icon, label = si.label }
     end
   else
     systemMenuRects = {}
@@ -3283,7 +3719,7 @@ local function handleDesktopTouch(event, t)
           end
           if hitMember then
             holdState = hitMember
-          elseif not win.state.folder.recycle then
+          elseif win.state.folder and not win.state.folder.recycle then
             holdState = { x = tx, y = ty, startTick = getTime(), target = "folderspace",
               folder = win.state.folder, fired = false }
           end
@@ -3292,7 +3728,36 @@ local function handleDesktopTouch(event, t)
       end
     end
     -- Start long-press timer for icon (move), clock or desktop
-    if not startOpen and not contextMenu then
+    if startOpen and not contextMenu then
+      -- long-press on a start menu item → "Create shortcut" context menu
+      local hitStartItem
+      for _, item in ipairs(startMenuRects.items or {}) do
+        if hitRect(tx, ty, item.x, item.y, item.w, item.h) then
+          hitStartItem = item
+          break
+        end
+      end
+      if not hitStartItem and gamesOpen then
+        for _, gi in ipairs(gamesMenuRects.items or {}) do
+          if hitRect(tx, ty, gi.x, gi.y, gi.w, gi.h) then
+            hitStartItem = gi
+            break
+          end
+        end
+      end
+      if not hitStartItem and systemOpen then
+        for _, si in ipairs(systemMenuRects.items or {}) do
+          if hitRect(tx, ty, si.x, si.y, si.w, si.h) then
+            hitStartItem = si
+            break
+          end
+        end
+      end
+      if hitStartItem and not hitStartItem.submenu then
+        holdState = { x = tx, y = ty, startTick = getTime(), target = "startitem",
+          startItem = hitStartItem, fired = false }
+      end
+    elseif not startOpen and not contextMenu then
       local hitIcon
       for _, ic in ipairs(DESKTOP_ICONS or {}) do
         if ic.onDesktop ~= false and hitRect(tx, ty, ic.x, ic.y, ICON_CELL_W - 2, ICON_CELL_H - 2) then
@@ -3316,8 +3781,9 @@ local function handleDesktopTouch(event, t)
           holdState = { x = tx, y = ty, startTick = getTime(), target = "icon", icon = hitIcon, fired = false }
         end
       elseif hitFolder then
-        -- Recycle bin itself: no long-press menu (just opens on tap)
-        if not hitFolder.recycle then
+        if hitFolder.recycle then
+          holdState = { x = tx, y = ty, startTick = getTime(), target = "recycle", folder = hitFolder, fired = false }
+        else
           holdState = { x = tx, y = ty, startTick = getTime(), target = "folder", folder = hitFolder, fired = false }
         end
       elseif hitRect(tx, ty, clockRect.x, clockRect.y, clockRect.w, clockRect.h) then
@@ -3685,6 +4151,7 @@ local function run(event, touchState)
     local folder = holdState.folder
     local moved = holdState.moved
     local isFld = holdState.isFld
+    local startItem = holdState.startItem
     local hx = holdState.x
     local hy = holdState.y
     holdState = nil
@@ -3725,10 +4192,14 @@ local function run(event, touchState)
       end
     elseif target == "clock" then
       openContextMenu("clock", hx, hy)
+    elseif target == "recycle" then
+      openContextMenu("recycle", hx, hy)
     elseif target == "desktop" then
       openContextMenu("desktop", hx, hy)
     elseif target == "folderspace" then
       openFolderSpaceContextMenu(folder, hx, hy)
+    elseif target == "startitem" then
+      openStartItemContextMenu(startItem, hx, hy)
     end
   end
 
@@ -3786,7 +4257,7 @@ local function run(event, touchState)
   -- Draw the icon being dragged above all windows (desktop or folder member)
   if iconDrag and iconDrag.icon then
     local dic = iconDrag.icon
-    drawIconGraphic(dic.id, dic.x, dic.y)
+    drawIconGraphic(dic.iconId or dic.id, dic.x, dic.y)
     local dlbl = fitText(dic.label, ICON_CELL_W)
     drawText(dic.x + 29, dic.y + 35, dlbl, C_BLACK, SMLSIZE + CENTER)
     drawText(dic.x + 28, dic.y + 34, dlbl, C_WHITE, SMLSIZE + CENTER)
