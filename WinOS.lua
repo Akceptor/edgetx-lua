@@ -36,6 +36,9 @@ local CALC = {}   -- calculator app internals
 local NP = {}     -- notepad app internals
 local SND = {}    -- wav scan / playback
 local GLYPH = {}  -- transport-control glyphs
+-- System Properties app; a field like CALC/NP/SND/GLYPH/links above, to spare
+-- the main chunk's 200-locals-per-function budget
+local SYS = {}
 
 ---------------------------------------------------------------------
 -- CONFIG & STATE
@@ -87,7 +90,7 @@ local DESKTOP_ICONS -- desktop icons; positions persisted in config
 -- members: icon ids, or "@"..folderName for a nested folder member
 local DESKTOP_FOLDERS = {} -- { { name, x, y, members = { <icon id> | "@"..folderName } } }; persisted in config line 6
 local RECYCLE_NAME = "Recycle"
--- link helpers live in one table: the main chunk sits at 194/200 locals
+-- link helpers live in one table: the main chunk measured 168/200 locals
 -- (luac -p enforces the cap), so they are fields, not top-level locals
 local links = {}
 
@@ -3059,11 +3062,16 @@ local function openItemContextMenu(item, loc, px, py)
           openRenameLinkDialog(item)
         end }
     end
-    items[#items + 1] = { label = "Delete", action = function()
-        recycleBin.moveTo(item)
-        saveConfig()
-        setStatus("Moved to Recycle")
-      end }
+    if item.id == "myradio" then
+      -- My Radio is the "This PC" entry: Properties only, never Delete
+      items[#items + 1] = { label = "Properties", action = function() SYS.open() end }
+    else
+      items[#items + 1] = { label = "Delete", action = function()
+          recycleBin.moveTo(item)
+          saveConfig()
+          setStatus("Moved to Recycle")
+        end }
+    end
   end
   local mw = 132
   local itemH = 22
@@ -3105,6 +3113,131 @@ local function openStartItemContextMenu(startItem, px, py)
   local mx = clamp(px, 2, W - mw - 2)
   local my = clamp(py, 2, DESK_H - mh - 2)
   contextMenu = { x = mx, y = my, w = mw, h = mh, itemH = itemH, items = items }
+end
+
+-- one formatter so the rows and the GC toast agree
+SYS.kb = function(v) return string.format("%.1f KB", v) end
+
+-- nil-safe numeric probe: a missing API or a non-number both read as nil
+SYS.num = function(fn, a)
+  if type(fn) ~= "function" then return nil end
+  local ok, v = pcall(fn, a)
+  if ok and type(v) == "number" then return v end
+  return nil
+end
+
+-- System Properties: the runtime view behind My Radio's long-press menu.
+-- Every probe is pcall-guarded and a missing API reads "n/a", so the window
+-- still opens on a firmware that lacks one of them.
+SYS.open = function()
+  local sw = math.min(math.floor(W * 0.80), W - 16)
+  local sh = math.min(math.floor(DESK_H * 0.90), DESK_H - 16)
+  openWindow({
+    id = "sysprops",
+    title = "System Properties",
+    w = sw,
+    h = sh,
+    x = math.floor((W - sw) / 2),
+    y = math.floor((DESK_H - sh) / 2),
+    state = {},
+    draw = function(w, cx, cy, cw, ch)
+      drawRectFill(cx + 2, cy + 2, cw - 4, ch - 4, C_FACE)
+
+      local rows = {}
+      local function add(label, value) rows[#rows + 1] = { label, value } end
+      local num = SYS.num
+
+      local ver = "n/a"
+      if getVersion then
+        local ok, v, rad = pcall(getVersion)
+        if ok and v then ver = tostring(v) .. (rad and (" / " .. tostring(rad)) or "") end
+      end
+      add("Firmware", ver)
+      add("Lua", (_VERSION and tostring(_VERSION)) or "n/a")
+
+      -- collectgarbage("count") is cheap enough to re-read every frame
+      local used = num(collectgarbage, "count")
+      if used and (not SYS.peak or used > SYS.peak) then SYS.peak = used end
+      add("Heap used", used and SYS.kb(used) or "n/a")
+
+      -- getAvailableMemory() answers in bytes, not KB, and is the figure the
+      -- "the heap keeps growing" worry actually needs
+      local freeB = num(getAvailableMemory)
+      local freeKb = freeB and freeB / 1024
+      add("Heap free", freeKb and SYS.kb(freeKb) or "n/a")
+      -- used and free come from different counters, so the sum is a bound
+      add("Heap total", (used and freeKb) and ("~" .. SYS.kb(used + freeKb)) or "n/a")
+      add("Peak used", SYS.peak and SYS.kb(SYS.peak) or "n/a")
+      add("Last GC", w.state.freed and (SYS.kb(w.state.freed) .. " freed") or "not run")
+
+      add("Windows", #windows .. " open")
+
+      local function plural(n, word)
+        return n .. " " .. word .. (n == 1 and "" or "s")
+      end
+
+      local onDesk, deskFld = 0, 0
+      for _, ic in ipairs(DESKTOP_ICONS or {}) do
+        if ic.onDesktop ~= false then onDesk = onDesk + 1 end
+      end
+      for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+        if not parentFolderOf(f) then deskFld = deskFld + 1 end
+      end
+      add("Desktop", plural(onDesk, "icon") .. ", " .. plural(deskFld, "folder"))
+
+      local rec = recycleBin.find()
+      add("Recycle", plural(rec and #(rec.members or {}) or 0, "item"))
+
+      if SYS.bootTick then
+        local s = math.floor((getTime() - SYS.bootTick) / 1000)
+        add("Session", string.format("%02d:%02d:%02d", math.floor(s / 3600), math.floor(s / 60) % 60, s % 60))
+      else
+        add("Session", "n/a")
+      end
+
+      local bat = "n/a"
+      if getValue then
+        local ok, bv = pcall(getValue, "tx-voltage")
+        if ok and type(bv) == "number" and bv > 0 then bat = string.format("%.2f V", bv) end
+      end
+      add("Battery", bat)
+
+      local listH = ch - BTN_H - 8
+      local pitch = math.max(11, math.min(18, math.floor((listH - 4) / math.max(1, #rows))))
+      local ty = cy + 4
+      for i, r in ipairs(rows) do
+        local yy = ty + (i - 1) * pitch
+        drawText(cx + 8, yy, r[1], C_DARK, SMLSIZE)
+        drawText(cx + 96, yy, fitText(r[2], cw - 104, SMLSIZE), C_BLACK, SMLSIZE)
+      end
+
+      -- a full GC is far too slow to run per frame, so it is a button, not a row
+      local bw = okBtnW(cw)
+      local bx = cx + math.floor((cw - bw) / 2)
+      local by = cy + ch - BTN_H - 4
+      drawButton(bx, by, bw, BTN_H, "Collect GC", false, C_BLACK)
+      w.state.gcRect = { x = bx, y = by, w = bw, h = BTN_H }
+    end,
+    onTouch = function(w, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      local num = SYS.num
+      local r = w.state.gcRect
+      if not (r and hitRect(tx, ty, r.x, r.y, r.w, r.h)) then return end
+      local before = num(collectgarbage, "count")
+      if not before then
+        setStatus("collectgarbage unavailable", 150)
+        return
+      end
+      pcall(collectgarbage, "collect")
+      local after = num(collectgarbage, "count")
+      if after then
+        w.state.freed = math.max(0, before - after)
+        setStatus("Heap " .. SYS.kb(after) .. " (" .. SYS.kb(w.state.freed) .. " freed)", 250)
+      else
+        setStatus("Garbage collected", 150)
+      end
+    end,
+  })
 end
 
 drawIconGraphic = function(id, x, y)
@@ -3659,6 +3792,10 @@ local function handleDesktopTouch(event, t)
             end
           end
         end
+        -- the Recycle bin is desktop furniture: nesting it in a folder hides it
+        if f and dragFld and dragFld.recycle then f = nil end
+        -- My Radio is not deletable, so the bin refuses it as a drop target too
+        if f and f.recycle and ic and ic.id == "myradio" then f = nil end
         -- cycle guard: a folder may not contain itself or one of its own members
         if f and not (dragFld and (f == dragFld or folderIsInside(dragFld, f))) then
           local ref = dragFld and ("@" .. dragFld.name) or ic.id
@@ -3781,16 +3918,9 @@ local function handleDesktopTouch(event, t)
         end
       end
       if hitIcon then
-        -- My Radio is excluded from the item menu (it just opens)
-        if hitIcon.id ~= "myradio" then
-          holdState = { x = tx, y = ty, startTick = getTime(), target = "icon", icon = hitIcon, fired = false }
-        end
+        holdState = { x = tx, y = ty, startTick = getTime(), target = "icon", icon = hitIcon, fired = false }
       elseif hitFolder then
-        if hitFolder.recycle then
-          holdState = { x = tx, y = ty, startTick = getTime(), target = "recycle", folder = hitFolder, fired = false }
-        else
-          holdState = { x = tx, y = ty, startTick = getTime(), target = "folder", folder = hitFolder, fired = false }
-        end
+        holdState = { x = tx, y = ty, startTick = getTime(), target = "folder", folder = hitFolder, fired = false }
       elseif hitRect(tx, ty, clockRect.x, clockRect.y, clockRect.w, clockRect.h) then
         holdState = { x = tx, y = ty, startTick = getTime(), target = "clock", fired = false }
       elseif ty < DESK_H then
@@ -4039,6 +4169,8 @@ local function init()
   focusedWin = nil
   statusMessage = nil
   statusUntil = 0
+  SYS.bootTick = getTime()
+  SYS.peak = nil
   -- loadConfig first: pruneMissing's folder-member filter must see folders
   loadConfig()
   pruneMissing()
@@ -4192,13 +4324,13 @@ local function run(event, touchState)
       if moved then
         iconDrag = { folder = folder, offX = hx - folder.x, offY = hy - folder.y,
           startX = hx, startY = hy, moved = true }
+      elseif folder.recycle then
+        openContextMenu("recycle", hx, hy)
       else
         openItemContextMenu(folder, recycleBin.location(folder), hx, hy)
       end
     elseif target == "clock" then
       openContextMenu("clock", hx, hy)
-    elseif target == "recycle" then
-      openContextMenu("recycle", hx, hy)
     elseif target == "desktop" then
       openContextMenu("desktop", hx, hy)
     elseif target == "folderspace" then
