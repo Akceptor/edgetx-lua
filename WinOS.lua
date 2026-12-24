@@ -32,6 +32,14 @@ local C_DARK_BG     = lcd.RGB(20, 28, 38)
 local C_GRID        = lcd.RGB(38, 52, 70)
 local C_UI_TEXT     = C_BLACK
 
+local CALC = {}   -- calculator app internals
+local NP = {}     -- notepad app internals
+local SND = {}    -- wav scan / playback
+local GLYPH = {}  -- transport-control glyphs
+-- System Properties app; a field like CALC/NP/SND/GLYPH/links above, to spare
+-- the main chunk's 200-locals-per-function budget
+local SYS = {}
+
 ---------------------------------------------------------------------
 -- CONFIG & STATE
 ---------------------------------------------------------------------
@@ -82,7 +90,7 @@ local DESKTOP_ICONS -- desktop icons; positions persisted in config
 -- members: icon ids, or "@"..folderName for a nested folder member
 local DESKTOP_FOLDERS = {} -- { { name, x, y, members = { <icon id> | "@"..folderName } } }; persisted in config line 6
 local RECYCLE_NAME = "Recycle"
--- link helpers live in one table: the main chunk sits at 194/200 locals
+-- link helpers live in one table: the main chunk measured 168/200 locals
 -- (luac -p enforces the cap), so they are fields, not top-level locals
 local links = {}
 
@@ -294,7 +302,7 @@ local function getFileSize(fullPath)
   return nil
 end
 
-local function playWavItem(path)
+function SND.playFile(path)
   local ok = pcall(playFile, path)
   if not ok then setStatus("playFile failed", 150) end
   return ok
@@ -1002,7 +1010,7 @@ openMyRadio = function(initialPath)
 
       if r.actPlay and hitRect(tx, ty, r.actPlay.x, r.actPlay.y, r.actPlay.w, r.actPlay.h) then
         local item = st.entries[st.selected]
-        if item then playWavItem(item.path) end
+        if item then SND.playFile(item.path) end
         return
       end
 
@@ -1052,7 +1060,7 @@ openMyRadio = function(initialPath)
           elseif isTextExt(getExt(item.name)) then
             openNotepad(item.path)
           elseif getExt(item.name) == "wav" then
-            playWavItem(item.path)
+            SND.playFile(item.path)
           end
         end
       end
@@ -1066,7 +1074,7 @@ end
 ---------------------------------------------------------------------
 -- APP: SOUNDS (WAV player, WMP98-style)
 ---------------------------------------------------------------------
-local function scanWavFiles()
+function SND.scan()
   local found = {}
   local function addDir(d, recurseDirs)
     for _, name in ipairs(safeDir(d)) do
@@ -1089,7 +1097,7 @@ local function scanWavFiles()
   return found
 end
 
-local function wavLe32(s, i)
+function SND.le32(s, i)
   local a, b, c, d = string.byte(s, i, i + 3)
   if not a then return nil end
   return a + b * 256 + c * 65536 + d * 16777216
@@ -1099,7 +1107,7 @@ end
 -- binary-read behaviour is unverified, so every step is pcall-guarded and a
 -- failure just means "--:--" in the UI. No f:seek() here: io.read of the
 -- skipped chunk is the only skip primitive we can rely on.
-local function parseWavDuration(path)
+function SND.duration(path)
   local f
   local ok = pcall(function() f = io.open(path, "rb") end)
   if not ok or not f then
@@ -1116,7 +1124,7 @@ local function parseWavDuration(path)
       local ch = io.read(f, 8)
       if not ch or #ch < 8 then return end
       local cid = string.sub(ch, 1, 4)
-      local csz = wavLe32(ch, 5)
+      local csz = SND.le32(ch, 5)
       if not csz or csz > 65536 then return end
       if cid == "fmt " then
         if csz < 16 or csz > 256 then return end
@@ -1124,7 +1132,7 @@ local function parseWavDuration(path)
         if not fmt or #fmt < 16 then return end
         local tag = string.byte(fmt, 1) + string.byte(fmt, 2) * 256
         if tag ~= 1 then return end
-        byteRate = wavLe32(fmt, 9)
+        byteRate = SND.le32(fmt, 9)
       elseif cid == "data" then
         dataSize = csz
         break
@@ -1140,14 +1148,14 @@ local function parseWavDuration(path)
   return dur
 end
 
-local function fmtWavSec(s)
+function SND.fmtSec(s)
   if not s then return "--:--" end
   s = math.floor(s + 0.5)
   return string.format("%02d:%02d", math.floor(s / 60), s % 60)
 end
 
 -- dir +1 = points right (left-aligned rows), dir -1 = points left
-local function drawGlyphTri(x, y, w, h, col, dir)
+function GLYPH.tri(x, y, w, h, col, dir)
   local mid = (h - 1) / 2
   for r = 0, h - 1 do
     local ww = math.max(1, math.floor(w * (1 - math.abs(r - mid) / (mid + 0.5))))
@@ -1159,31 +1167,31 @@ local function drawGlyphTri(x, y, w, h, col, dir)
   end
 end
 
-local function drawGlyphPause(x, y, h, col)
+function GLYPH.pause(x, y, h, col)
   drawRectFill(x, y, 3, h, col)
   drawRectFill(x + 5, y, 3, h, col)
 end
 
-local function drawGlyphStop(x, y, h, col)
+function GLYPH.stop(x, y, h, col)
   drawRectFill(x, y, h, h, col)
 end
 
 -- Input is blocked while the firmware plays: it has no stop API and no
 -- playback-state query, so the only honest control is a time-based guard.
-local function soundsExpire(st)
+function SND.expire(st)
   if st.playing and getTime() >= st.playing.untilTick then
     st.playing = nil
   end
 end
 
-local function soundsPlay(st, item)
-  soundsExpire(st)
+function SND.play(st, item)
+  SND.expire(st)
   if st.playing then
     setStatus("Already playing", 100)
     return
   end
   if not item then return end
-  local dur = parseWavDuration(item.path)
+  local dur = SND.duration(item.path)
   local startTick = getTime()
   local ok = pcall(playFile, item.path, st.vol)
   if not ok then
@@ -1219,7 +1227,7 @@ openSoundsApp = function()
     },
     draw = function(w, cx, cy, cw, ch)
       local st = w.state
-      soundsExpire(st)
+      SND.expire(st)
       st.rects = {}
 
       -- Toolbar
@@ -1309,7 +1317,7 @@ openSoundsApp = function()
       local elapsed = st.playing and math.floor((getTime() - st.playing.startTick) / 100) or 0
       drawText(cx + 4, panelY + 2, fitText(title, cw - 96, SMLSIZE), C_BLACK, SMLSIZE)
       drawText(cx + cw - 4, panelY + 2,
-        fmtWavSec(elapsed) .. "/" .. fmtWavSec(st.playing and st.playing.dur),
+        SND.fmtSec(elapsed) .. "/" .. SND.fmtSec(st.playing and st.playing.dur),
         C_DARK, SMLSIZE + RIGHT)
 
       local pbY = panelY + 15
@@ -1325,26 +1333,26 @@ openSoundsApp = function()
       local gx = cx + 4
       -- [<<] disabled: firmware has no stop/seek/pause API
       drawBevelBox(gx, trY, bw, trH, false, C_FACE)
-      drawGlyphTri(gx + 6, trY + 4, 8, 9, C_SHADOW, -1)
+      GLYPH.tri(gx + 6, trY + 4, 8, 9, C_SHADOW, -1)
       drawRectFill(gx + 15, trY + 4, 2, 9, C_SHADOW)
       gx = gx + bw + 2
       -- [>] play selection
       drawButton(gx, trY, bw, trH, "", false, C_BLACK)
-      drawGlyphTri(gx + 8, trY + 4, 9, 9, C_GREEN, 1)
+      GLYPH.tri(gx + 8, trY + 4, 9, 9, C_GREEN, 1)
       st.rects.play = { x = gx, y = trY, w = bw, h = trH }
       gx = gx + bw + 2
       -- [||] disabled
       drawBevelBox(gx, trY, bw, trH, false, C_FACE)
-      drawGlyphPause(gx + 7, trY + 4, 9, C_SHADOW)
+      GLYPH.pause(gx + 7, trY + 4, 9, C_SHADOW)
       gx = gx + bw + 2
       -- [] disabled
       drawBevelBox(gx, trY, bw, trH, false, C_FACE)
-      drawGlyphStop(gx + 7, trY + 4, 9, C_SHADOW)
+      GLYPH.stop(gx + 7, trY + 4, 9, C_SHADOW)
 
       local vsW = 64
       local vsX = cx + cw - vsW - 6
       drawRectFill(vsX - 12, trY + 5, 4, 7, C_BLACK)
-      drawGlyphTri(vsX - 8, trY + 3, 8, 11, C_BLACK, 1)
+      GLYPH.tri(vsX - 8, trY + 3, 8, 11, C_BLACK, 1)
       drawRectFill(vsX, trY + 7, vsW, 2, C_SHADOW)
       local kx = vsX + math.floor((st.vol - 1) / 4 * (vsW - 6))
       drawBevelBox(kx, trY + 2, 6, 12, true, C_FACE)
@@ -1361,7 +1369,7 @@ openSoundsApp = function()
       end
       if event ~= EVT_TOUCH_TAP then return end
       if r.scan and hitRect(tx, ty, r.scan.x, r.scan.y, r.scan.w, r.scan.h) then
-        st.entries = scanWavFiles()
+        st.entries = SND.scan()
         st.selected = nil
         st.scroll = 0
         return
@@ -1375,14 +1383,14 @@ openSoundsApp = function()
         return
       end
       if r.play and hitRect(tx, ty, r.play.x, r.play.y, r.play.w, r.play.h) then
-        soundsPlay(st, st.selected and st.entries[st.selected] or nil)
+        SND.play(st, st.selected and st.entries[st.selected] or nil)
         return
       end
       if r.rows then
         for _, row in ipairs(r.rows) do
           if hitRect(tx, ty, row.x, row.y, row.w, row.h) then
             st.selected = row.idx
-            soundsPlay(st, st.entries[row.idx])
+            SND.play(st, st.entries[row.idx])
             return
           end
         end
@@ -1408,7 +1416,7 @@ openSoundsApp = function()
     end,
   })
   if #win.state.entries == 0 then
-    win.state.entries = scanWavFiles()
+    win.state.entries = SND.scan()
   end
   return win
 end
@@ -1416,7 +1424,7 @@ end
 ---------------------------------------------------------------------
 -- APP: NOTEPAD (text editor with touch keyboard)
 ---------------------------------------------------------------------
-local NOTEPAD_KEYS = {
+NP.keys = {
   "1234567890",
   "qwertyuiop",
   "asdfghjkl",
@@ -1425,19 +1433,19 @@ local NOTEPAD_KEYS = {
 
 -- The capitals each key shifts to. All Latin here, so this could be string.upper,
 -- but spelling it out keeps the two rows visibly in step.
-local NOTEPAD_KEYS_CAPS = {
+NP.keysShift = {
   "1234567890",
   "QWERTYUIOP",
   "ASDFGHJKL",
   "ZXCVBNM,.-",
 }
 
-local function npClampCur(st)
+function NP.clampCur(st)
   st.cur = clamp(st.cur, 1, #st.text + 1)
 end
 
 -- 1-based offset where each line starts; last entry may point past the text
-local function npLineStarts(text)
+function NP.lineStarts(text)
   local starts = { 1 }
   for i = 1, #text do
     if string.sub(text, i, i) == "\n" then starts[#starts + 1] = i + 1 end
@@ -1446,7 +1454,7 @@ local function npLineStarts(text)
 end
 
 -- Line number and column of absolute cursor offset cur
-local function npCursorPos(text, cur, starts)
+function NP.cursorPos(text, cur, starts)
   local line = 1
   for i = 2, #starts do
     if starts[i] <= cur then line = i else break end
@@ -1454,14 +1462,14 @@ local function npCursorPos(text, cur, starts)
   return line, cur - starts[line] + 1
 end
 
-local function npInsert(st, s)
-  npClampCur(st)
+function NP.insert(st, s)
+  NP.clampCur(st)
   st.text = string.sub(st.text, 1, st.cur - 1) .. s .. string.sub(st.text, st.cur)
   st.cur = st.cur + #s
 end
 
-local function npBackspace(st)
-  npClampCur(st)
+function NP.bspace(st)
+  NP.clampCur(st)
   if st.cur > 1 then
     st.text = string.sub(st.text, 1, st.cur - 2) .. string.sub(st.text, st.cur)
     st.cur = st.cur - 1
@@ -1469,25 +1477,25 @@ local function npBackspace(st)
 end
 
 -- Move cursor up/down one line, keeping the column where possible
-local function npMoveLine(st, delta)
-  local starts = npLineStarts(st.text)
-  local line, col = npCursorPos(st.text, st.cur, starts)
+function NP.moveLine(st, delta)
+  local starts = NP.lineStarts(st.text)
+  local line, col = NP.cursorPos(st.text, st.cur, starts)
   line = clamp(line + delta, 1, #starts)
   local len = (line < #starts) and (starts[line + 1] - 1 - starts[line]) or (#st.text - starts[line] + 1)
   st.cur = starts[line] + clamp(col, 1, len) - 1
-  npClampCur(st)
+  NP.clampCur(st)
 end
 
-local NOTES_DIR = "/SCRIPTS/TOOLS/NOTES"
+NP.dir = "/SCRIPTS/TOOLS/NOTES"
 
-local function notesDirReady()
-  if isDirEntry(NOTES_DIR) then return true end
+function NP.dirReady()
+  if isDirEntry(NP.dir) then return true end
   if not mkdir then return false end
-  local ok = pcall(mkdir, NOTES_DIR)
-  return ok and isDirEntry(NOTES_DIR)
+  local ok = pcall(mkdir, NP.dir)
+  return ok and isDirEntry(NP.dir)
 end
 
-local function defaultNoteName()
+function NP.defaultName()
   local dt = getDateTime and getDateTime() or nil
   if not dt then return "note.txt" end
   -- seconds keep two notes opened in the same minute from overwriting each other
@@ -1496,14 +1504,14 @@ local function defaultNoteName()
 end
 
 -- Shared touch keyboard: char rows plus a caller-supplied special row
-local function npDrawKeys(cx, ky, cw, kh, st, specs, maxKeyH)
+function NP.drawKeys(cx, ky, cw, kh, st, specs, maxKeyH)
   st.rects.keys = st.rects.keys or {}
-  local keyH = math.floor(kh / (#NOTEPAD_KEYS + 1))
+  local keyH = math.floor(kh / (#NP.keys + 1))
   if maxKeyH and keyH > maxKeyH then keyH = maxKeyH end
   -- the key shows what it will insert, so a caps press is legible at a glance
   local kw = math.floor(cw / 10)
-  for r = 1, #NOTEPAD_KEYS do
-    local chars = st.caps and NOTEPAD_KEYS_CAPS[r] or NOTEPAD_KEYS[r]
+  for r = 1, #NP.keys do
+    local chars = st.caps and NP.keysShift[r] or NP.keys[r]
     -- real keyboards stagger rows; center each so short rows sit evenly
     local rowX = cx + math.floor((cw - #chars * kw) / 2)
     for c = 1, #chars do
@@ -1514,7 +1522,7 @@ local function npDrawKeys(cx, ky, cw, kh, st, specs, maxKeyH)
       st.rects.keys[#st.rects.keys + 1] = { ch = ch, x = chx, y = y, w = kw - 1, h = keyH - 1 }
     end
   end
-  local sy = ky + #NOTEPAD_KEYS * keyH
+  local sy = ky + #NP.keys * keyH
   local sw = math.floor(cw / #specs)
   for i, sd in ipairs(specs) do
     local sxx = cx + (i - 1) * sw
@@ -1523,11 +1531,11 @@ local function npDrawKeys(cx, ky, cw, kh, st, specs, maxKeyH)
   end
 end
 
-local function npTapKeys(st, tx, ty)
+function NP.tapKeys(st, tx, ty)
   for _, k in ipairs(st.rects.keys or {}) do
     if hitRect(tx, ty, k.x, k.y, k.w, k.h) then
       if k.ch then
-        npInsert(st, k.ch)
+        NP.insert(st, k.ch)
       elseif k.fn then
         k.fn()
       end
@@ -1537,11 +1545,11 @@ local function npTapKeys(st, tx, ty)
   return false
 end
 
-local function npSpecs(st, extra)
+function NP.specs(st, extra)
   local specs = {
     { label = "Caps", fn = function() st.caps = not st.caps end },
-    { label = "Space", fn = function() npInsert(st, " ") end },
-    { label = "Bksp",  fn = function() npBackspace(st) end },
+    { label = "Space", fn = function() NP.insert(st, " ") end },
+    { label = "Bksp",  fn = function() NP.bspace(st) end },
   }
   for _, sd in ipairs(extra) do specs[#specs + 1] = sd end
   return specs
@@ -1561,8 +1569,8 @@ openNotepad = function(path)
     dir = splitPath(path)
   else
     content = ""
-    dir = NOTES_DIR
-    savePath = joinPath(NOTES_DIR, defaultNoteName())
+    dir = NP.dir
+    savePath = joinPath(NP.dir, NP.defaultName())
   end
   local _, fname = splitPath(savePath)
   return openWindow({
@@ -1591,8 +1599,8 @@ openNotepad = function(path)
         lines[#lines + 1] = ln
       end
       st.maxScroll = math.max(0, #lines - rows)
-      npClampCur(st)
-      st.curLine, st.curCol = npCursorPos(st.text, st.cur, npLineStarts(st.text))
+      NP.clampCur(st)
+      st.curLine, st.curCol = NP.cursorPos(st.text, st.cur, NP.lineStarts(st.text))
       st.scroll = clamp(st.scroll, 0, st.maxScroll)
       -- keep cursor row visible
       if st.curLine <= st.scroll then st.scroll = st.curLine - 1 end
@@ -1626,11 +1634,11 @@ openNotepad = function(path)
 
       -- Touch keyboard
       local kbY = cy + textH + 4
-      local specs = npSpecs(st, {
-        { label = "Enter", fn = function() npInsert(st, "\n") end },
+      local specs = NP.specs(st, {
+        { label = "Enter", fn = function() NP.insert(st, "\n") end },
         { label = "Save",  fn = function()
-            if st.isNew and not notesDirReady() then
-              showMessageBox("Notepad", "Cannot create:\n" .. NOTES_DIR)
+            if st.isNew and not NP.dirReady() then
+              showMessageBox("Notepad", "Cannot create:\n" .. NP.dir)
               return
             end
             if not writeAll(st.path, st.text) then
@@ -1643,20 +1651,20 @@ openNotepad = function(path)
             setStatus("Saved: " .. nm)
           end },
       })
-      npDrawKeys(cx, kbY, cw, ch - textH - 4, st, specs)
+      NP.drawKeys(cx, kbY, cw, ch - textH - 4, st, specs)
     end,
     onTouch = function(w, event, tx, ty)
       local st = w.state
       if event ~= EVT_TOUCH_TAP then return end
       if st.rects.up and hitRect(tx, ty, st.rects.up.x, st.rects.up.y, st.rects.up.w, st.rects.up.h) then
-        npMoveLine(st, -1)
+        NP.moveLine(st, -1)
         return
       end
       if st.rects.dn and hitRect(tx, ty, st.rects.dn.x, st.rects.dn.y, st.rects.dn.w, st.rects.dn.h) then
-        npMoveLine(st, 1)
+        NP.moveLine(st, 1)
         return
       end
-      npTapKeys(st, tx, ty)
+      NP.tapKeys(st, tx, ty)
     end,
     -- the same wheel that steps through lists walks the cursor one char at a time
     onEvent = function(w, event)
@@ -1674,7 +1682,7 @@ end
 -- APP: CALCULATOR
 ---------------------------------------------------------------------
 -- Keypad rows; a row with a single label is drawn as one full-width key
-local CALC_ROWS = {
+CALC.rows = {
   { "C", "CE", "Bksp", "+/-" },
   { "7", "8", "9", "/" },
   { "4", "5", "6", "*" },
@@ -1683,7 +1691,7 @@ local CALC_ROWS = {
   { "=" },
 }
 
-local function calcClear(st)
+function CALC.clear(st)
   st.display = "0"
   st.acc = nil
   st.pendingOp = nil
@@ -1693,11 +1701,11 @@ local function calcClear(st)
   st.err = nil
 end
 
-local function calcShowNum(st, n)
+function CALC.showNum(st, n)
   st.display = string.format("%.10g", n)
 end
 
-local function calcCompute(a, op, b)
+function CALC.compute(a, op, b)
   if op == "+" then return a + b end
   if op == "-" then return a - b end
   if op == "*" then return a * b end
@@ -1706,7 +1714,7 @@ local function calcCompute(a, op, b)
 end
 
 -- A failed operation latches until the next key press clears it
-local function calcFail(st, msg)
+function CALC.fail(st, msg)
   st.err = msg
   st.acc = nil
   st.pendingOp = nil
@@ -1716,8 +1724,8 @@ local function calcFail(st, msg)
   st.fresh = true
 end
 
-local function calcDigit(st, d)
-  if st.err then calcClear(st) end
+function CALC.digit(st, d)
+  if st.err then CALC.clear(st) end
   if st.fresh then
     st.display = d
     st.fresh = false
@@ -1726,8 +1734,8 @@ local function calcDigit(st, d)
   end
 end
 
-local function calcDot(st)
-  if st.err then calcClear(st) end
+function CALC.dot(st)
+  if st.err then CALC.clear(st) end
   if st.fresh then
     st.display = "0."
     st.fresh = false
@@ -1736,14 +1744,14 @@ local function calcDot(st)
   end
 end
 
-local function calcBackspace(st)
+function CALC.bspace(st)
   if st.err or st.fresh then return end
   local d = string.sub(st.display, 1, -2)
   if d == "" or d == "-" then d = "0" end
   st.display = d
 end
 
-local function calcNegate(st)
+function CALC.negate(st)
   if st.err then return end
   if st.display == "0" then return end
   if string.sub(st.display, 1, 1) == "-" then
@@ -1754,7 +1762,7 @@ local function calcNegate(st)
 end
 
 -- Windows behaviour: + and - take the percent of the accumulator, * and / of the entry
-local function calcPercent(st)
+function CALC.percent(st)
   if st.err then return end
   local v = tonumber(st.display)
   if not v then return end
@@ -1763,20 +1771,20 @@ local function calcPercent(st)
   else
     v = v / 100
   end
-  calcShowNum(st, v)
+  CALC.showNum(st, v)
 end
 
-local function calcOperator(st, op)
+function CALC.operator(st, op)
   if st.err then return end
   local b = tonumber(st.display) or 0
   if st.pendingOp and not st.fresh then
-    local r, err = calcCompute(st.acc, st.pendingOp, b)
+    local r, err = CALC.compute(st.acc, st.pendingOp, b)
     if not r then
-      calcFail(st, err)
+      CALC.fail(st, err)
       return
     end
     st.acc = r
-    calcShowNum(st, r)
+    CALC.showNum(st, r)
   else
     st.acc = b
   end
@@ -1786,7 +1794,7 @@ local function calcOperator(st, op)
   st.fresh = true
 end
 
-local function calcEquals(st)
+function CALC.equals(st)
   if st.err then return end
   local op, b
   if st.pendingOp then
@@ -1800,39 +1808,39 @@ local function calcEquals(st)
     return
   end
   if not b then return end
-  local r, err = calcCompute(st.acc, op, b)
+  local r, err = CALC.compute(st.acc, op, b)
   if not r then
-    calcFail(st, err)
+    CALC.fail(st, err)
     return
   end
   st.repeatOp = op
   st.repeatOperand = b
   st.pendingOp = nil
   st.acc = r
-  calcShowNum(st, r)
+  CALC.showNum(st, r)
   st.fresh = true
 end
 
-local function calcKey(st, k)
+function CALC.key(st, k)
   if k == "C" then
-    calcClear(st)
+    CALC.clear(st)
   elseif k == "CE" then
     st.display = "0"
     st.fresh = true
   elseif k == "Bksp" then
-    calcBackspace(st)
+    CALC.bspace(st)
   elseif k == "+/-" then
-    calcNegate(st)
+    CALC.negate(st)
   elseif k == "%" then
-    calcPercent(st)
+    CALC.percent(st)
   elseif k == "=" then
-    calcEquals(st)
+    CALC.equals(st)
   elseif k == "." then
-    calcDot(st)
+    CALC.dot(st)
   elseif k == "+" or k == "-" or k == "*" or k == "/" then
-    calcOperator(st, k)
+    CALC.operator(st, k)
   else
-    calcDigit(st, k)
+    CALC.digit(st, k)
   end
 end
 
@@ -1862,10 +1870,10 @@ local openCalcApp = function()
       drawText(cx + cw - 6, cy + dispH - valH - 4, st.display, C_BLACK, MIDSIZE + RIGHT)
 
       local ky = cy + dispH + 4
-      local keyH = math.max(12, math.floor((ch - dispH - 4) / #CALC_ROWS))
+      local keyH = math.max(12, math.floor((ch - dispH - 4) / #CALC.rows))
       local keyW = math.floor(cw / 4)
-      for r = 1, #CALC_ROWS do
-        local row = CALC_ROWS[r]
+      for r = 1, #CALC.rows do
+        local row = CALC.rows[r]
         for c = 1, #row do
           local label = row[c]
           local kx = cx + (c - 1) * keyW
@@ -1880,7 +1888,7 @@ local openCalcApp = function()
       if event ~= EVT_TOUCH_TAP then return end
       for _, k in ipairs(w.state.rects.keys or {}) do
         if hitRect(tx, ty, k.x, k.y, k.w, k.h) then
-          calcKey(w.state, k.key)
+          CALC.key(w.state, k.key)
           return
         end
       end
@@ -2505,7 +2513,7 @@ openNewFolderDialog = function(rename, parentFolder)
     h = h,
     x = math.floor((W - w) / 2),
     y = math.floor((DESK_H - h) / 2),
-    -- mimics notepad keyboard state so npInsert/npBackspace work untouched;
+    -- mimics notepad keyboard state so NP.insert/NP.bspace work untouched;
     -- cur sits past the last char so typing appends
     state = { text = initText, cur = #initText + 1, caps = false, rects = { keys = {} } },
     draw = function(win, cx, cy, cw, ch)
@@ -2519,7 +2527,7 @@ openNewFolderDialog = function(rename, parentFolder)
       drawBevelBox(cx + 4 + labelW, cy + 1, cw - 8 - labelW, fieldH, false, C_WHITE)
       drawText(cx + 8 + labelW, ty, st.text .. "|", C_BLACK, SMLSIZE)
       local kbY = cy + 1 + fieldH + 8
-      local specs = npSpecs(st, {
+      local specs = NP.specs(st, {
         { label = "OK", fn = function()
             local name = sanitizeFolderName(st.text)
             if name == "" then name = "Folder" end
@@ -2552,11 +2560,11 @@ openNewFolderDialog = function(rename, parentFolder)
           end },
         { label = "Cancel", fn = function() closeWindow(win) end },
       })
-      npDrawKeys(cx, kbY, cw, ch - (kbY - cy), st, specs)
+      NP.drawKeys(cx, kbY, cw, ch - (kbY - cy), st, specs)
     end,
     onTouch = function(win, event, tx, ty)
       if event ~= EVT_TOUCH_TAP then return end
-      npTapKeys(win.state, tx, ty)
+      NP.tapKeys(win.state, tx, ty)
     end,
   })
   return win
@@ -2911,7 +2919,7 @@ openRenameLinkDialog = function(link)
       drawBevelBox(cx + 4 + labelW, cy + 1, cw - 8 - labelW, fieldH, false, C_WHITE)
       drawText(cx + 8 + labelW, ty, st.text .. "|", C_BLACK, SMLSIZE)
       local kbY = cy + 1 + fieldH + 8
-      local specs = npSpecs(st, {
+      local specs = NP.specs(st, {
         { label = "OK", fn = function()
             local name = string.gsub(st.text, "[;|=@%c]", "")
             name = string.gsub(name, "^%s+", "")
@@ -2925,11 +2933,11 @@ openRenameLinkDialog = function(link)
           end },
         { label = "Cancel", fn = function() closeWindow(win) end },
       })
-      npDrawKeys(cx, kbY, cw, ch - (kbY - cy), st, specs)
+      NP.drawKeys(cx, kbY, cw, ch - (kbY - cy), st, specs)
     end,
     onTouch = function(win, event, tx, ty)
       if event ~= EVT_TOUCH_TAP then return end
-      npTapKeys(win.state, tx, ty)
+      NP.tapKeys(win.state, tx, ty)
     end,
   })
 end
@@ -3054,11 +3062,16 @@ local function openItemContextMenu(item, loc, px, py)
           openRenameLinkDialog(item)
         end }
     end
-    items[#items + 1] = { label = "Delete", action = function()
-        recycleBin.moveTo(item)
-        saveConfig()
-        setStatus("Moved to Recycle")
-      end }
+    if item.id == "myradio" then
+      -- My Radio is the "This PC" entry: Properties only, never Delete
+      items[#items + 1] = { label = "Properties", action = function() SYS.open() end }
+    else
+      items[#items + 1] = { label = "Delete", action = function()
+          recycleBin.moveTo(item)
+          saveConfig()
+          setStatus("Moved to Recycle")
+        end }
+    end
   end
   local mw = 132
   local itemH = 22
@@ -3102,6 +3115,131 @@ local function openStartItemContextMenu(startItem, px, py)
   contextMenu = { x = mx, y = my, w = mw, h = mh, itemH = itemH, items = items }
 end
 
+-- one formatter so the rows and the GC toast agree
+SYS.kb = function(v) return string.format("%.1f KB", v) end
+
+-- nil-safe numeric probe: a missing API or a non-number both read as nil
+SYS.num = function(fn, a)
+  if type(fn) ~= "function" then return nil end
+  local ok, v = pcall(fn, a)
+  if ok and type(v) == "number" then return v end
+  return nil
+end
+
+-- System Properties: the runtime view behind My Radio's long-press menu.
+-- Every probe is pcall-guarded and a missing API reads "n/a", so the window
+-- still opens on a firmware that lacks one of them.
+SYS.open = function()
+  local sw = math.min(math.floor(W * 0.80), W - 16)
+  local sh = math.min(math.floor(DESK_H * 0.90), DESK_H - 16)
+  openWindow({
+    id = "sysprops",
+    title = "System Properties",
+    w = sw,
+    h = sh,
+    x = math.floor((W - sw) / 2),
+    y = math.floor((DESK_H - sh) / 2),
+    state = {},
+    draw = function(w, cx, cy, cw, ch)
+      drawRectFill(cx + 2, cy + 2, cw - 4, ch - 4, C_FACE)
+
+      local rows = {}
+      local function add(label, value) rows[#rows + 1] = { label, value } end
+      local num = SYS.num
+
+      local ver = "n/a"
+      if getVersion then
+        local ok, v, rad = pcall(getVersion)
+        if ok and v then ver = tostring(v) .. (rad and (" / " .. tostring(rad)) or "") end
+      end
+      add("Firmware", ver)
+      add("Lua", (_VERSION and tostring(_VERSION)) or "n/a")
+
+      -- collectgarbage("count") is cheap enough to re-read every frame
+      local used = num(collectgarbage, "count")
+      if used and (not SYS.peak or used > SYS.peak) then SYS.peak = used end
+      add("Heap used", used and SYS.kb(used) or "n/a")
+
+      -- getAvailableMemory() answers in bytes, not KB, and is the figure the
+      -- "the heap keeps growing" worry actually needs
+      local freeB = num(getAvailableMemory)
+      local freeKb = freeB and freeB / 1024
+      add("Heap free", freeKb and SYS.kb(freeKb) or "n/a")
+      -- used and free come from different counters, so the sum is a bound
+      add("Heap total", (used and freeKb) and ("~" .. SYS.kb(used + freeKb)) or "n/a")
+      add("Peak used", SYS.peak and SYS.kb(SYS.peak) or "n/a")
+      add("Last GC", w.state.freed and (SYS.kb(w.state.freed) .. " freed") or "not run")
+
+      add("Windows", #windows .. " open")
+
+      local function plural(n, word)
+        return n .. " " .. word .. (n == 1 and "" or "s")
+      end
+
+      local onDesk, deskFld = 0, 0
+      for _, ic in ipairs(DESKTOP_ICONS or {}) do
+        if ic.onDesktop ~= false then onDesk = onDesk + 1 end
+      end
+      for _, f in ipairs(DESKTOP_FOLDERS or {}) do
+        if not parentFolderOf(f) then deskFld = deskFld + 1 end
+      end
+      add("Desktop", plural(onDesk, "icon") .. ", " .. plural(deskFld, "folder"))
+
+      local rec = recycleBin.find()
+      add("Recycle", plural(rec and #(rec.members or {}) or 0, "item"))
+
+      if SYS.bootTick then
+        local s = math.floor((getTime() - SYS.bootTick) / 1000)
+        add("Session", string.format("%02d:%02d:%02d", math.floor(s / 3600), math.floor(s / 60) % 60, s % 60))
+      else
+        add("Session", "n/a")
+      end
+
+      local bat = "n/a"
+      if getValue then
+        local ok, bv = pcall(getValue, "tx-voltage")
+        if ok and type(bv) == "number" and bv > 0 then bat = string.format("%.2f V", bv) end
+      end
+      add("Battery", bat)
+
+      local listH = ch - BTN_H - 8
+      local pitch = math.max(11, math.min(18, math.floor((listH - 4) / math.max(1, #rows))))
+      local ty = cy + 4
+      for i, r in ipairs(rows) do
+        local yy = ty + (i - 1) * pitch
+        drawText(cx + 8, yy, r[1], C_DARK, SMLSIZE)
+        drawText(cx + 96, yy, fitText(r[2], cw - 104, SMLSIZE), C_BLACK, SMLSIZE)
+      end
+
+      -- a full GC is far too slow to run per frame, so it is a button, not a row
+      local bw = okBtnW(cw)
+      local bx = cx + math.floor((cw - bw) / 2)
+      local by = cy + ch - BTN_H - 4
+      drawButton(bx, by, bw, BTN_H, "Collect GC", false, C_BLACK)
+      w.state.gcRect = { x = bx, y = by, w = bw, h = BTN_H }
+    end,
+    onTouch = function(w, event, tx, ty)
+      if event ~= EVT_TOUCH_TAP then return end
+      local num = SYS.num
+      local r = w.state.gcRect
+      if not (r and hitRect(tx, ty, r.x, r.y, r.w, r.h)) then return end
+      local before = num(collectgarbage, "count")
+      if not before then
+        setStatus("collectgarbage unavailable", 150)
+        return
+      end
+      pcall(collectgarbage, "collect")
+      local after = num(collectgarbage, "count")
+      if after then
+        w.state.freed = math.max(0, before - after)
+        setStatus("Heap " .. SYS.kb(after) .. " (" .. SYS.kb(w.state.freed) .. " freed)", 250)
+      else
+        setStatus("Garbage collected", 150)
+      end
+    end,
+  })
+end
+
 drawIconGraphic = function(id, x, y)
   local ix = x + 14
   local iy = y + 2
@@ -3117,7 +3255,7 @@ drawIconGraphic = function(id, x, y)
     drawRectOutline(ix + 3, iy + 2, 20, 26, C_BLACK)
     drawHLine(ix + 6, iy + 7, 14, C_DARK)
     drawHLine(ix + 6, iy + 11, 10, C_DARK)
-    drawGlyphTri(ix + 6, iy + 16, 10, 8, C_GREEN, 1)
+    GLYPH.tri(ix + 6, iy + 16, 10, 8, C_GREEN, 1)
   elseif id == "calendar" then
     drawRectFill(ix + 3, iy + 3, 22, 24, C_WHITE)
     drawRectOutline(ix + 3, iy + 3, 22, 24, C_BLACK)
@@ -3654,6 +3792,10 @@ local function handleDesktopTouch(event, t)
             end
           end
         end
+        -- the Recycle bin is desktop furniture: nesting it in a folder hides it
+        if f and dragFld and dragFld.recycle then f = nil end
+        -- My Radio is not deletable, so the bin refuses it as a drop target too
+        if f and f.recycle and ic and ic.id == "myradio" then f = nil end
         -- cycle guard: a folder may not contain itself or one of its own members
         if f and not (dragFld and (f == dragFld or folderIsInside(dragFld, f))) then
           local ref = dragFld and ("@" .. dragFld.name) or ic.id
@@ -3776,16 +3918,9 @@ local function handleDesktopTouch(event, t)
         end
       end
       if hitIcon then
-        -- My Radio is excluded from the item menu (it just opens)
-        if hitIcon.id ~= "myradio" then
-          holdState = { x = tx, y = ty, startTick = getTime(), target = "icon", icon = hitIcon, fired = false }
-        end
+        holdState = { x = tx, y = ty, startTick = getTime(), target = "icon", icon = hitIcon, fired = false }
       elseif hitFolder then
-        if hitFolder.recycle then
-          holdState = { x = tx, y = ty, startTick = getTime(), target = "recycle", folder = hitFolder, fired = false }
-        else
-          holdState = { x = tx, y = ty, startTick = getTime(), target = "folder", folder = hitFolder, fired = false }
-        end
+        holdState = { x = tx, y = ty, startTick = getTime(), target = "folder", folder = hitFolder, fired = false }
       elseif hitRect(tx, ty, clockRect.x, clockRect.y, clockRect.w, clockRect.h) then
         holdState = { x = tx, y = ty, startTick = getTime(), target = "clock", fired = false }
       elseif ty < DESK_H then
@@ -4034,6 +4169,8 @@ local function init()
   focusedWin = nil
   statusMessage = nil
   statusUntil = 0
+  SYS.bootTick = getTime()
+  SYS.peak = nil
   -- loadConfig first: pruneMissing's folder-member filter must see folders
   loadConfig()
   pruneMissing()
@@ -4187,13 +4324,13 @@ local function run(event, touchState)
       if moved then
         iconDrag = { folder = folder, offX = hx - folder.x, offY = hy - folder.y,
           startX = hx, startY = hy, moved = true }
+      elseif folder.recycle then
+        openContextMenu("recycle", hx, hy)
       else
         openItemContextMenu(folder, recycleBin.location(folder), hx, hy)
       end
     elseif target == "clock" then
       openContextMenu("clock", hx, hy)
-    elseif target == "recycle" then
-      openContextMenu("recycle", hx, hy)
     elseif target == "desktop" then
       openContextMenu("desktop", hx, hy)
     elseif target == "folderspace" then
